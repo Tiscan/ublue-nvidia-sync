@@ -1,0 +1,6 @@
+# Internal working files, not part of the published project:
+# - the upstream original, kept locally for diffing (linked from the README instead)
+original-script.sh
+# - the model-review caller harnesses, tied to this maintainer's local API setup
+round2_neon.py
+round2_sonnet.py
