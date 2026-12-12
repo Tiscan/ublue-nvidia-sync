@@ -80,6 +80,27 @@ runtime ([tests.sh](tests.sh), [tests_policy.py](tests_policy.py)); see
 [docs/reviews/](docs/reviews/) for the two rounds of independent model red-team reviews that
 drove the fixes, and [docs/keys/](docs/keys/) for the pinned key material.
 
+## AI disclosure
+
+This project was created and tested with substantial AI assistance. To be specific:
+
+- **The hardened rewrite was written by an AI agent**, from the original script and a set of
+  human-approved review findings.
+- **Two rounds of independent adversarial review were performed by different frontier models**
+  (Google Gemini 4 Neon and Claude Sonnet 5.5), each auditing the other's findings and the
+  fixes that followed them. Their unedited reports are published in
+  [docs/reviews/](docs/reviews/), and every finding-to-change is traceable in
+  [FIXES.md](FIXES.md).
+- **The test harnesses** ([tests.sh](tests.sh), [tests_policy.py](tests_policy.py)) **were
+  AI-written**, including the design that extracts the code under test from the script at
+  runtime.
+- **The human role**: scoping, review decisions and go/no-go at every step (Tiscan), plus
+  real-hardware deployment and verification on Fedora 45 with Secure Boot — including the
+  sigstore-enforced image pulls and the daily-update timer, which ran live before this
+  repository was published.
+
+Treat it like any community script: read it before running it as root.
+
 ## Credits & license
 
 - Original script by [AmilieFOSS](https://fixupx.com/AmilieFOSS); this version builds on
