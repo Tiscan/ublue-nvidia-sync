@@ -49,6 +49,8 @@ open(os.path.join(out, 'deferral.sh'), 'w').write(
     block(r'^if \[ "\$auto" = yes \] && interactive_session; then$', r'^rm -f "\$state/deferrals"$'))
 open(os.path.join(out, 'audit_newer_kernels.sh'), 'w').write(
     block(r'^audit_newer_kernels\(\)', r'^\}$'))
+open(os.path.join(out, 'flush_notice.sh'), 'w').write(
+    block(r'^flush_notice\(\)', r'^\}$'))
 PY
 
 # ---------- shims ----------
@@ -318,6 +320,8 @@ export MOCK_MODINFO="$work/modinfo"
 # The boot default points at the driverless newer kernel to prove it gets corrected.
 MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64; export MOCK_DEFAULT
 old_kernel=7.3.8-300.fc45.x86_64; old_driver=620.85.02; expected_signer="ublue kernel"
+old_signer="ublue kernel"
+MOCK_REPOQUERY=updates; export MOCK_REPOQUERY   # where the newer kernel came from
 auto=no   # the real script always sets it; set -u is fatal on a bare read
 # shellcheck disable=SC1090
 source "$work/audit_newer_kernels.sh"
@@ -338,19 +342,34 @@ audit_newer_kernels > /dev/null 2>&1 || boom "audit failed on pending kernel"
 [ ! -s "$work/dnf.log" ] && [ ! -s "$work/grubby.log" ] && ok "pending update kernel left alone" || boom "pending kernel touched"
 # A non-Fedora kernel is never removed, but a default pointing at it still gets corrected.
 printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
-MOCK_RPM_VENDOR="Red Hat, Inc. (KOJI test build)" MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64
-export MOCK_RPM_VENDOR MOCK_DEFAULT
+MOCK_REPOQUERY=koji-build MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64
+export MOCK_REPOQUERY MOCK_DEFAULT
 : > "$work/dnf.log"; : > "$work/grubby.log"
 audit_newer_kernels > /dev/null 2>&1 || boom "audit failed on non-Fedora kernel"
 [ ! -s "$work/dnf.log" ] && grep -q "set-default /boot/vmlinuz-$old_kernel" "$work/grubby.log" && ok "non-Fedora kernel kept, boot default still corrected" || boom "non-Fedora kernel handled wrong"
-unset MOCK_RPM_VENDOR MOCK_DEFAULT
+MOCK_REPOQUERY=updates; export MOCK_REPOQUERY; unset MOCK_DEFAULT
 # Timer mode removes without a prompt and notifies.
 printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 : > "$work/dnf.log"
 out=$( auto=yes; source "$work/audit_newer_kernels.sh"; audit_newer_kernels )
 echo "$out" | grep -q "^NOTIFY:" && grep -q "remove" "$work/dnf.log" && ok "auto mode removes and notifies" || boom "auto mode did not remove/notify"
 
-echo "== prune keeps a kernel with a driver =="
+# Under a working RPM Fusion driver the default is NOT moved (M2).
+old_signer="fedoraca"
+: > "$work/grubby.log"
+( source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) >/dev/null 2>&1
+[ ! -s "$work/grubby.log" ] && ok "RPM Fusion driver: default not moved" || boom "default moved under an RPM Fusion driver"
+old_signer="ublue kernel"
+# The notice left by an unattended run is shown once at the next desk run.
+source "$work/flush_notice.sh" 2>/dev/null || { echo "extraction of flush_notice missing"; }
+notify_users() { if [ "$auto" = yes ]; then mkdir -p "$state"; printf '%s\n%s\n' "$1" "$2" > "$state/notice"; else echo "SHOWN:$2"; fi; }
+rm -f "$state/notice"
+( auto=yes; notify_users "NVIDIA driver updated" "Reboot before starting games." )
+[ -s "$state/notice" ] && ok "timer notification is kept on disk" || boom "timer notification not persisted"
+shown=$( auto=no; flush_notice )
+echo "$shown" | grep -q "Reboot before starting games" && [ ! -f "$state/notice" ] && ok "kept notification is shown once and cleared" || boom "notice not flushed: $shown"
+
+echo "== prune never leaves a single kernel =="
 # Running a driverless newer kernel: the older kernel with the driver must survive.
 # 7.3.8 has the driver; 7.3.9 is running without one; 7.3.10 is the pending new one.
 cat > "$work/rpm-db" <<'EOF'
@@ -374,6 +393,17 @@ printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 prune_kernels >/dev/null
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.8' && ok "older driverless kernel pruned normally" || boom "expected prune did not happen: $rem"
+# Driver-only update: running kernel = new kernel, driver replaced and never booted. The
+# older kernel must stay so the machine keeps two kernels.
+cat > "$work/rpm-db" <<'KERNELS'
+kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
+kernel-core-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
+KERNELS
+old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.9-100.fc45.x86_64
+: > "$work/dnf.log"
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+[ -z "$rem" ] && ok "driver-only update keeps the older kernel (two kernels kept)" || boom "pruned down to one kernel: $rem"
 
 echo
 echo "Passed: $pass  Failed: $fail"

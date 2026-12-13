@@ -44,8 +44,7 @@ def run(code, policy_path, backup):
     code = code.replace("POLICY_PATH", repr(policy_path)).replace(
         "sys.argv[1]", repr(backup))
     # drop the backup-argv parse and restorecon (real paths don't exist here)
-    code = code.replace("import json, os, shutil, sys", "import json, os, shutil")
-    code = re.sub(r"backup = sys\.argv\[1\]", "pass", code)
+    code = code.replace("backup = sys.argv[1]", "pass")
     code = re.sub(r"[ ]*try:\n[ ]+import subprocess.*?[ ]*except Exception:\n[ ]*pass\n?",
                   "", code, flags=re.S)
     exec(compile(code, "<merge-block>", "exec"), ns)
@@ -118,6 +117,16 @@ with tempfile.TemporaryDirectory() as td:
           docker["docker.io"] == [{"type": "insecureAcceptAnything"}])
     check("removal branch leaves default intact",
           doc["default"] == [{"type": "insecureAcceptAnything"}])
+
+    # 4c. A corrupt policy must stop the run and leave the file untouched; it must
+    #     not be replaced by a default that accepts anything.
+    corrupt = '{"default": [{"type": "insecureAcceptAnything"}], "transports": ['
+    open(policy, "w").write(corrupt)
+    try:
+        run(merge_code, policy, backup)
+        check("corrupt policy is refused", False)
+    except SystemExit:
+        check("corrupt policy is refused", open(policy).read() == corrupt)
 
     # 5. Atomic replace: no leftover .new temp file.
     check("no leftover temp file after merge",

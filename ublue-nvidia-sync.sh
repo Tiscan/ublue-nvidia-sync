@@ -58,7 +58,7 @@ esac
 on_error() {
     local rc=$?
     [ "$$" = "$BASHPID" ] || exit "$rc"
-    if [ "$auto" = yes ]; then
+    if [ "$auto" = yes ] && declare -F notify_users >/dev/null; then
         notify_users "uBlue NVIDIA Sync update failed" "Unexpected failure (exit $rc). Run it by hand: sudo $installed_script"
     fi
     exit "$rc"
@@ -131,6 +131,20 @@ notify_users() {
         runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
             notify-send -u critical -a "uBlue NVIDIA Sync" "$1" "$2" || true
     done < <(loginctl list-users --no-legend)
+    # A timer run only happens with nobody logged in, so this notification reaches an
+    # empty room. Keep the last one on disk; flush_notice shows it at the next run that
+    # happens while someone is at the desk.
+    if [ "$auto" = yes ]; then
+        mkdir -p "$state"
+        printf '%s\n%s\n' "$1" "$2" > "$state/notice"
+    fi
+}
+
+# Show a notification left by an unattended run, once.
+flush_notice() {
+    [ -s "$state/notice" ] || return 0
+    notify_users "$(sed -n 1p "$state/notice")" "$(sed -n 2p "$state/notice")"
+    rm -f "$state/notice"
 }
 
 # Asks the firmware to trust a key on the next boot, with a one-time password.
@@ -257,8 +271,12 @@ entry = {
 os.makedirs(os.path.dirname(backup), exist_ok=True)
 try:
     doc = json.load(open(path))
-except (FileNotFoundError, json.JSONDecodeError):
+except FileNotFoundError:
+    # No policy at all: start from the stock accept-anything default.
     doc = {"default": [{"type": "insecureAcceptAnything"}], "transports": {}}
+except json.JSONDecodeError:
+    # A corrupt policy must not be silently replaced by one that accepts anything.
+    sys.exit("could not update the podman image policy: /etc/containers/policy.json is not valid JSON")
 # Back up ONLY the pre-existing original, and only once: re-copying on every run
 # would store the already-modified policy, so --restore would reinstate a policy
 # that points at the key file it just deleted.
@@ -372,6 +390,18 @@ prune_kernels() {
         [ "$(modinfo -k "$k" -F signer nvidia 2>/dev/null || true)" = "$expected_signer" ] && good=("$k")
     done
     keep+=("${good[@]}")
+    # Never prune down to a single kernel: after a driver-only update (new kernel = running
+    # kernel) the keep list is one kernel whose driver was just replaced and never booted.
+    # Keep the newest other installed kernel as well.
+    local kept=0
+    for k in "${installed_versions[@]}"; do
+        [[ " ${keep[*]} " == *" $k "* ]] && kept=$((kept + 1))
+    done
+    if [ "$kept" -lt 2 ]; then
+        for k in "${installed_versions[@]}"; do
+            [[ " ${keep[*]} " == *" $k "* ]] || keep+=("$k")   # ascending: the last one is the newest
+        done
+    fi
     for k in "${installed_versions[@]}"; do
         [[ " ${keep[*]} " == *" $k "* ]] && continue
         # Queue only packages that are actually installed: one missing name in a
@@ -403,14 +433,23 @@ audit_newer_kernels() {
             echo "Warning: newer kernel $ver has an NVIDIA module signed by '$signer', not Universal Blue." >&2
             continue
         fi
-        if [ "$(rpm -q --qf '%{VENDOR}' "kernel-core-$ver" 2>/dev/null | sed -n 1p)" != "Fedora Project" ]; then
-            echo "Warning: newer kernel $ver has no Universal Blue driver and was not installed from Fedora; leaving it alone." >&2
-            continue
-        fi
+        # Only kernels that came from the Fedora repos qualify. The RPM vendor does not
+        # tell them apart: a Koji build someone installed on purpose carries the same one.
+        local from
+        from=$(dnf repoquery --installed -q --qf '%{from_repo}\n' "kernel-core-$ver" 2>/dev/null | sed -n 1p)
+        case "$from" in
+            fedora|updates|updates-archive|anaconda) ;;
+            *)
+                echo "Warning: newer kernel $ver has no Universal Blue driver but did not come from the Fedora repos (from: ${from:-unknown}); leaving it alone." >&2
+                continue
+                ;;
+        esac
         stale+=("$ver")
     done < <(rpm -qa --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V)
-    # The boot default must never point at a kernel without a driver.
-    if [ "$old_driver" != none ]; then
+    # The boot default must never point at a kernel without a driver. Only when the
+    # running driver is Universal Blue's: under a working RPM Fusion driver a kernel with
+    # an akmods module is fine, and "no Universal Blue module" is not "no driver".
+    if [ "$old_signer" = "$expected_signer" ]; then
         default_kernel=$(grubby --default-kernel || true)
         default_kernel=${default_kernel#/boot/vmlinuz-}
         if [ -n "$default_kernel" ] && [ "$default_kernel" != "$old_kernel" ] \
@@ -430,8 +469,9 @@ audit_newer_kernels() {
     if [ "$auto" = no ]; then
         confirm "Remove them? The current kernel $old_kernel stays; they come back once uBlue has a driver for them."
     fi
-    # Only the version-tied subpackages of the stale kernels go; nothing else is allowed to
-    # be erased to resolve the removal.
+    # dnf remove takes dependents with it (kernel-devel-matched, third-party kmod builds
+    # for that kernel); that is expected. Nothing outside this kernel's dependency tree
+    # is allowed to be erased to resolve the removal: no --allowerasing.
     if dnf -y remove "${pkgs[@]}"; then
         echo "Removed: ${stale[*]}"
         if [ "$auto" = yes ]; then
@@ -555,6 +595,8 @@ fi
 
 # In timer mode, defer when someone is logged in (see interactive_session above).
 if [ "$auto" = yes ] && interactive_session; then
+    # Someone is at the desk: this is where a notification left by an unattended run shows.
+    flush_notice
     # A desktop that stays logged in for days would defer forever with nothing but a
     # journal line. Count the deferrals and nag after a few, instead of staying silent.
     mkdir -p "$state"
@@ -567,6 +609,8 @@ if [ "$auto" = yes ] && interactive_session; then
     exit 0
 fi
 rm -f "$state/deferrals"
+# A by-hand run happens at the desk too.
+[ "$auto" = yes ] || flush_notice
 
 key=/etc/pki/ublue/public_key.der
 key_url=https://raw.githubusercontent.com/ublue-os/akmods/main/certs/public_key.der

@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+Fixes from a third independent review (Claude Fable 5.2, `docs/reviews/fable-review.md`).
+
+### Fixed
+
+- **Notifications from the timer reach the desk.** An unattended run only happens with
+  nobody logged in, so its "reboot needed" / "kernel removed" notifications went to an
+  empty room. The last one is now kept on disk and shown at the next run that happens
+  while someone is logged in.
+- **Pruning never leaves a single kernel.** After a driver-only update the keep list was
+  one kernel whose driver had just been replaced and never booted; the older kernel is
+  now kept as well.
+- **The boot default is only moved when the running driver is Universal Blue's.** Under
+  a working RPM Fusion driver a kernel with an akmods module is fine.
+- **Only kernels from the Fedora repos are removed as driverless.** The RPM vendor does
+  not distinguish a Koji build someone installed on purpose; the repository a kernel
+  came from does.
+- A corrupt `/etc/containers/policy.json` stops the run instead of being replaced by a
+  default that accepts anything.
+- An unexpected early failure no longer calls the notification function before it exists.
+
+### Tests
+
+- Persisted-notice flush, driver-only-update pruning, RPM Fusion default guard and
+  repository-origin check in `tests.sh` (38 tests); corrupt-policy refusal in
+  `tests_policy.py` (14 tests).
+
+Not adopted, documented as residuals: re-checking the login session right before the
+DNF transaction, deferring the newer-kernel removal until the image has been pulled,
+and a shutdown inhibitor around transactions. See the review file for the scenarios.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
@@ -47,7 +79,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.1.0] - 2026-12-12
 
-Hardened rewrite of the FortniteOnLinux script. The full findings-to-changes ledger
+Initial release: hardened rewrite of the FortniteOnLinux script. The full findings-to-changes ledger
 is in [FIXES.md](FIXES.md); the short version:
 
 - `/boot` can no longer fill up: old kernels are pruned, free space is pre-flighted,
