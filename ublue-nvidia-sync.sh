@@ -363,8 +363,15 @@ PY
 # so without this /boot fills up over time.
 prune_kernels() {
     local keep=("$old_kernel" "$new_kernel") k name pkgs=()
-    local -a installed_versions=()
+    local -a installed_versions=() good=()
     mapfile -t installed_versions < <(rpm -qa --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V || true)
+    # Also keep the newest installed kernel that has a working driver. The running kernel
+    # may have none (booted into a build uBlue lags behind), and then it is worthless as a
+    # fallback while the kernel that can actually run this GPU would otherwise be pruned.
+    for k in "${installed_versions[@]}"; do
+        [ "$(modinfo -k "$k" -F signer nvidia 2>/dev/null || true)" = "$expected_signer" ] && good=("$k")
+    done
+    keep+=("${good[@]}")
     for k in "${installed_versions[@]}"; do
         [[ " ${keep[*]} " == *" $k "* ]] && continue
         # Queue only packages that are actually installed: one missing name in a

@@ -222,6 +222,7 @@ mirror_case "nothing extra installed -> nothing mirrored" "" kernel
 mirror_case "devel-matched only" "kernel-devel-matched-6.12.12-205.fc45.x86_64" kernel-devel-matched
 
 echo "== prune kernels =="
+expected_signer="ublue kernel"   # prune_kernels keeps the newest kernel signed by this
 prune_case() { # prune_case <desc> <expected-csv> <oldk> <newk> <db-lines "name version"...>
     local desc="$1" expected="$2" oldk="$3" newk="$4"; shift 4
     : > "$work/rpm-db"; : > "$work/dnf.log"
@@ -348,6 +349,31 @@ printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 : > "$work/dnf.log"
 out=$( auto=yes; source "$work/audit_newer_kernels.sh"; audit_newer_kernels )
 echo "$out" | grep -q "^NOTIFY:" && grep -q "remove" "$work/dnf.log" && ok "auto mode removes and notifies" || boom "auto mode did not remove/notify"
+
+echo "== prune keeps a kernel with a driver =="
+# Running a driverless newer kernel: the older kernel with the driver must survive.
+# 7.3.8 has the driver; 7.3.9 is running without one; 7.3.10 is the pending new one.
+cat > "$work/rpm-db" <<'EOF'
+kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
+kernel-core-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
+kernel-core-7.3.10-200.fc45.x86_64 7.3.10-200.fc45.x86_64 0:7.3.10-1
+EOF
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"
+# shellcheck disable=SC1090
+source "$work/prune_kernels.sh"
+old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.10-200.fc45.x86_64
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+echo "$rem" | grep -q '7.3.8' && boom "kernel with a working driver was pruned" || ok "newest kernel with a driver kept"
+echo "$rem" | grep -q '7.3.9' && boom "running kernel pruned" || ok "running (driverless) kernel still kept"
+[ -z "$rem" ] && ok "nothing else to prune" || boom "unexpected removal: $rem"
+# When the running kernel itself has the driver, nothing extra is kept.
+printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+echo "$rem" | grep -q '7.3.8' && ok "older driverless kernel pruned normally" || boom "expected prune did not happen: $rem"
 
 echo
 echo "Passed: $pass  Failed: $fail"

@@ -14,6 +14,9 @@ version numbers yet, so entries are dated instead.
   removes it (only version-tied subpackages, never the running kernel, never a kernel
   with a working module, never a non-Fedora build). Interactive runs confirm; the timer
   removes and sends a notification.
+- **Pruning keeps a usable fallback kernel.** `prune_kernels` now also keeps the newest
+  installed kernel with a uBlue-signed module. Before, a machine running a driverless
+  newer kernel could lose the one kernel able to run the GPU to pruning.
 
 ### Fixed
 
@@ -37,7 +40,8 @@ version numbers yet, so entries are dated instead.
 
 ### Tests
 
-- Deferral counter and newer-kernel audit coverage in `tests.sh` (30 tests, up from 19).
+- Deferral counter, newer-kernel audit and fallback-aware pruning coverage in `tests.sh`
+  (34 tests, up from 19).
 
 ## 2026-12-12 - Initial public release
 
