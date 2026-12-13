@@ -39,7 +39,7 @@ error() {
     # In timer mode a failure must not be silent (journalctl alone is not read).
     # notify_users is not defined yet during the earliest checks.
     if [ "$auto" = yes ] && declare -F notify_users >/dev/null; then
-        notify_users "uBlue NVIDIA Sync update failed" "$* Run it by hand: sudo $installed_script"
+        notify_users "uBlue NVIDIA Sync update failed" "$* Run it by hand: sudo $installed_script" failure
     fi
     exit 1
 }
@@ -62,9 +62,13 @@ esac
 if [ "$notice_only" = yes ]; then
     notice=$state/notice
     stamp=${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia-sync.seen
-    [ -s "$notice" ] && [ "$notice" -nt "$stamp" ] || exit 0
+    [ -s "$notice" ] && [ -r "$notice" ] && [ "$notice" -nt "$stamp" ] || exit 0
+    # The reboot this notice asked for has happened (the loaded module is the one on
+    # disk): nothing to show. Inlined: the functions below are not defined yet.
+    loaded=$(cat /sys/module/nvidia/version 2>/dev/null || true)
+    [ "$(sed -n 3p "$notice")" = reboot ] && [ -n "$loaded" ] && [ "$loaded" = "$(modinfo -F version nvidia 2>/dev/null || true)" ] && exit 0
     command -v notify-send >/dev/null || exit 0
-    mkdir -p "${stamp%/*}"
+    mkdir -p "${stamp%/*}" 2>/dev/null || exit 0
     notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && touch "$stamp"
     exit 0
 fi
@@ -76,7 +80,7 @@ on_error() {
     local rc=$?
     [ "$$" = "$BASHPID" ] || exit "$rc"
     if [ "$auto" = yes ] && declare -F notify_users >/dev/null; then
-        notify_users "uBlue NVIDIA Sync update failed" "Unexpected failure (exit $rc). Run it by hand: sudo $installed_script"
+        notify_users "uBlue NVIDIA Sync update failed" "Unexpected failure (exit $rc). Run it by hand: sudo $installed_script" failure
     fi
     exit "$rc"
 }
@@ -143,14 +147,17 @@ done
 persist_notice=yes
 
 # Desktop notification for everyone logged in, used by the timer.
+# $3 (optional) is the kind of notice kept on disk: "failure" or "reboot".
 notify_users() {
     local uid user
     # A timer run only happens with nobody logged in, so this notification reaches an
-    # empty room. Keep it on disk: it is shown at the next desktop login (autostart
-    # entry), at the next timer run that finds someone logged in, or on a by-hand run.
+    # empty room. Keep it on disk: it is shown once per user at the next desktop login
+    # (autostart entry) and at the next run that finds someone logged in.
     if [ "$auto" = yes ] && [ "$persist_notice" = yes ]; then
         mkdir -p "$state"
-        printf '%s\n%s\n' "$1" "$2" > "$state/notice"
+        printf '%s\n%s\n%s\n' "$1" "$2" "${3:-}" > "$state/notice"
+        # Readable by the users who will be shown it, whatever the root umask is.
+        chmod 755 "$state"; chmod 644 "$state/notice"
     fi
     command -v notify-send >/dev/null || return 0
     while read -r uid user _; do
@@ -160,16 +167,41 @@ notify_users() {
     done < <(loginctl list-users --no-legend)
 }
 
-# Show a notification left by an unattended run, once. Always echoed as well: a by-hand
-# run over SSH, or a session without a notification daemon, must not lose it unseen.
+# True once the loaded NVIDIA module is the one on disk, i.e. the reboot a notice asked
+# for has happened.
+notice_reboot_done() {
+    local loaded on_disk
+    loaded=$(cat /sys/module/nvidia/version 2>/dev/null || true)
+    on_disk=$(modinfo -F version nvidia 2>/dev/null || true)
+    [ -n "$loaded" ] && [ "$loaded" = "$on_disk" ]
+}
+
+# A successful run retires a failure notice from an earlier night. Nothing else: a
+# "reboot needed" notice stays until the reboot (see notice_reboot_done), and an
+# informational one until it has been shown or replaced.
+clear_failure_notice() {
+    [ "$(sed -n 3p "$state/notice" 2>/dev/null)" = failure ] && rm -f "$state/notice"
+    return 0
+}
+
+# Show a notification left by an unattended run. Always echoed: a by-hand run over SSH, or
+# a session without a notification daemon, must not lose it unseen. Every logged-in user
+# gets it through the same --notice path as the desktop login, so the per-user stamp
+# makes it exactly once per user however many times this runs.
 flush_notice() {
     [ -s "$state/notice" ] || return 0
-    local title body
-    title=$(sed -n 1p "$state/notice")
-    body=$(sed -n 2p "$state/notice")
-    echo "Notice from the last unattended run: $title. $body"
-    persist_notice=no notify_users "$title" "$body"
-    rm -f "$state/notice"
+    local uid user home
+    if [ "$(sed -n 3p "$state/notice")" = reboot ] && notice_reboot_done; then
+        rm -f "$state/notice"
+        return 0
+    fi
+    echo "Notice from the last unattended run: $(sed -n 1p "$state/notice"). $(sed -n 2p "$state/notice")"
+    while read -r uid user _; do
+        home=$(getent passwd "$user" | cut -d: -f6)
+        [ -n "$home" ] && [ -S "/run/user/$uid/bus" ] || continue
+        runuser -u "$user" -- env HOME="$home" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            "$installed_script" --notice || true
+    done < <(loginctl list-users --no-legend)
 }
 
 # Asks the firmware to trust a key on the next boot, with a one-time password.
@@ -245,6 +277,7 @@ EOF
     # The notice file is compared against a per-user stamp so it is shown exactly once.
     # Runs the installed script as the logged-in user with --notice (no shell one-liner:
     # a desktop Entry Exec only accepts double-quoted strings, so this stays a plain path).
+    mkdir -p /etc/xdg/autostart
     cat > /etc/xdg/autostart/ublue-nvidia-sync-notice.desktop <<EOF
 [Desktop Entry]
 Type=Application
@@ -438,9 +471,11 @@ prune_kernels() {
     done
     [ -z "${new_kernel:-}" ] || [[ " ${installed_versions[*]} " == *" $new_kernel "* ]] || kept=$((kept + 1))
     if [ "$kept" -lt 2 ]; then
+        local extra=""
         for k in "${installed_versions[@]}"; do
-            [[ " ${keep[*]} " == *" $k "* ]] || keep+=("$k")   # ascending: the last one is the newest
+            [[ " ${keep[*]} " == *" $k "* ]] || extra="$k"   # ascending: the last one is the newest
         done
+        [ -z "$extra" ] || keep+=("$extra")
     fi
     for k in "${installed_versions[@]}"; do
         [[ " ${keep[*]} " == *" $k "* ]] && continue
@@ -771,6 +806,7 @@ for pending_kernel in "${pending_kernels[@]}"; do
     fi
     # The default kernel is safe; the newest driver simply waits for a reboot.
     echo "The last update for kernel $pending_kernel waits for a reboot (the default kernel $default_kernel has a working driver)."
+    [ "$auto" = no ] || clear_failure_notice
     setup_automatic
     exit 0
 done
@@ -781,6 +817,7 @@ if [ "$repair" = yes ] \
     # back by hand): the repair is one grubby call, no network or transaction needed.
     grubby --set-default "/boot/vmlinuz-$pending_kernel"
     echo "Repaired: the default boot kernel is now $pending_kernel, whose driver and initramfs are intact."
+    [ "$auto" = no ] || clear_failure_notice
     setup_automatic
     exit 0
 fi
@@ -835,7 +872,7 @@ fi
 if [ "$repair" = no ] && [ "$(cat "$state/image" 2>/dev/null || true)" = "$image_id" ]; then
     echo "Already up to date."
     # A failure notice from an earlier night is stale once a run succeeds.
-    [ "$auto" = no ] || rm -f "$state/notice"
+    [ "$auto" = no ] || clear_failure_notice
     setup_automatic
     exit 0
 fi
@@ -874,7 +911,7 @@ if [ "$repair" = no ] && [ "$old_kernel" = "$new_kernel" ] && [ "$old_driver" = 
     echo "Already up to date."
     mkdir -p "$state"
     # A failure notice from an earlier night is stale once a run succeeds.
-    [ "$auto" = no ] || rm -f "$state/notice"
+    [ "$auto" = no ] || clear_failure_notice
     echo "$image_id" > "$state/image"
     setup_automatic
     exit 0
@@ -1009,4 +1046,4 @@ echo "Reboot when ready, then check: nvidia-smi shows $new_driver and 'modinfo -
 echo "The new kernel is the default. The old kernel is kept, but it has no NVIDIA driver anymore."
 echo "To boot the old kernel by default: grubby --set-default /boot/vmlinuz-$old_kernel"
 setup_automatic
-[ "$auto" = no ] || notify_users "NVIDIA driver updated" "Reboot before starting games. Kernel $new_kernel, NVIDIA $new_driver."
+[ "$auto" = no ] || notify_users "NVIDIA driver updated" "Reboot before starting games. Kernel $new_kernel, NVIDIA $new_driver." reboot

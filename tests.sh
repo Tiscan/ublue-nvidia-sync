@@ -51,6 +51,10 @@ open(os.path.join(out, 'audit_newer_kernels.sh'), 'w').write(
     block(r'^audit_newer_kernels\(\)', r'^\}$'))
 open(os.path.join(out, 'notify_users.sh'), 'w').write(
     block(r'^notify_users\(\)', r'^\}$'))
+open(os.path.join(out, 'clear_failure_notice.sh'), 'w').write(
+    block(r'^clear_failure_notice\(\)', r'^\}$'))
+open(os.path.join(out, 'notice_reboot_done.sh'), 'w').write(
+    block(r'^notice_reboot_done\(\)', r'^\}$'))
 open(os.path.join(out, 'flush_notice.sh'), 'w').write(
     block(r'^flush_notice\(\)', r'^\}$'))
 PY
@@ -286,12 +290,12 @@ source "$work/flush_notice.sh"
 installed_script=/usr/local/sbin/ublue-nvidia-sync; export installed_script
 # The block ends with exit 0 in the branch, so run it in a subshell and keep counting.
 interactive_session() { return 0; }
-notify_users() { echo "NOTIFY:$2"; }
+notify_users() { [ "$persist_notice" = no ] || { echo "PERSISTED-UNSAFE"; return 1; }; echo "NOTIFY:$2"; }
 ( auto=yes; source "$work/deferral.sh" ) >/dev/null
 ( auto=yes; source "$work/deferral.sh" ) >/dev/null
 [ "$(cat "$state/deferrals")" = 2 ] && ok "two deferrals counted, no nag" || boom "deferral count wrong after two"
 out=$( auto=yes; source "$work/deferral.sh" )
-echo "$out" | grep -q "^NOTIFY:" && ok "third deferral notifies" || boom "no notification on the third deferral"
+echo "$out" | grep -q "^NOTIFY:" && ! echo "$out" | grep -q PERSISTED-UNSAFE && ok "third deferral notifies, live only" || boom "deferral nag wrong: $out"
 # A run that gets past the check clears the counter.
 ( auto=no; source "$work/deferral.sh" ) >/dev/null
 [ ! -f "$state/deferrals" ] && ok "counter cleared when the update proceeds" || boom "deferral counter not cleared"
@@ -301,6 +305,7 @@ cat > "$shims/modinfo" <<'EOF'
 #!/usr/bin/env bash
 # MOCK_MODINFO lines: "<kver> <signer>"; no line = no module for that kernel.
 kver=""; while [ $# -gt 0 ]; do [ "$1" = "-k" ] && kver="$2"; shift; done
+[ -n "$kver" ] || { echo "${MOCK_MODINFO_VERSION:-}"; exit 0; }
 awk -v k="$kver" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "${MOCK_MODINFO:-/dev/null}"
 EOF
 chmod +x "$shims/modinfo"
@@ -333,7 +338,10 @@ confirm() { :; }
 notify_users() { echo "NOTIFY:$1"; }
 : > "$work/dnf.log"; : > "$work/grubby.log"
 audit_newer_kernels > "$work/audit.out" 2>&1 || boom "audit function failed"
-# By hand with "no" on the prompt (no terminal here): nothing is removed and the run goes on.
+# By hand with "no" on the prompt (no controlling terminal under setsid): nothing is
+# removed and the run goes on.
+declare -p old_kernel old_signer expected_signer auto state MOCK_RPM_DB MOCK_MODINFO MOCK_REPOQUERY MOCK_DNF_LOG MOCK_GRUBBY_LOG MOCK_DEFAULT > "$work/audit-env.sh"
+setsid --wait bash -c 'source "$1"; source "$2"; audit_newer_kernels' _ "$work/audit-env.sh" "$work/audit_newer_kernels.sh" > "$work/audit.out" 2>&1 </dev/null
 [ ! -s "$work/dnf.log" ] && grep -q "Keeping them" "$work/audit.out" && ok "declining keeps the kernel and the run continues" || boom "decline path wrong: $(cat "$work/audit.out" | tail -2)"
 out=$( auto=yes; audit_newer_kernels )
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
@@ -374,23 +382,53 @@ MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64; export MOCK_DEFAULT
 : > "$work/dnf.log"
 unset MOCK_DEFAULT
 old_signer="ublue kernel"
-# The notice left by an unattended run is shown once at the next desk run.
-source "$work/flush_notice.sh" 2>/dev/null || { echo "extraction of flush_notice missing"; }
+# The notice an unattended run leaves behind: stored with a kind, shown once per user
+# through --notice's stamp, retired only when it is really stale.
 # shellcheck disable=SC1090
-source "$work/notify_users.sh"   # the real function (no notify-send here: it persists, then returns)
+source "$work/notify_users.sh"   # the real function (no notify-send here: it stores, then returns)
+# shellcheck disable=SC1090
+source "$work/clear_failure_notice.sh"
+# shellcheck disable=SC1090
+source "$work/notice_reboot_done.sh"
 persist_notice=yes
 rm -f "$state/notice"
-( auto=yes; notify_users "NVIDIA driver updated" "Reboot before starting games." )
-[ -s "$state/notice" ] && ok "timer notification is kept on disk" || boom "timer notification not persisted"
-shown=$( auto=no; flush_notice )
-echo "$shown" | grep -q "^Notice from the last unattended run" && ok "flush echoes the notice to the terminal" || boom "flush did not echo"
-echo "$shown" | grep -q "Reboot before starting games" && [ ! -f "$state/notice" ] && ok "kept notification is shown once and cleared" || boom "notice not flushed: $shown"
+( auto=yes; notify_users "NVIDIA driver updated" "Reboot before starting games." reboot )
+[ -s "$state/notice" ] && [ "$(sed -n 3p "$state/notice")" = reboot ] && ok "timer notification is stored with its kind" || boom "timer notification not persisted"
+# A success clears only failure notices: the reboot notice must survive.
+clear_failure_notice
+[ -s "$state/notice" ] && ok "a successful run keeps the reboot notice" || boom "reboot notice deleted by a successful run"
+printf 'uBlue NVIDIA Sync update failed\nRun it by hand.\nfailure\n' > "$state/notice"
+clear_failure_notice
+[ ! -f "$state/notice" ] && ok "a successful run clears a failure notice" || boom "failure notice not cleared"
 # Live messages (shown at the desk) are not stored and replayed.
+rm -f "$state/notice"
 ( auto=yes; persist_notice=no notify_users "Updates are waiting" "skipped 4 days" )
 [ ! -f "$state/notice" ] && ok "message shown live is not stored again" || boom "live message persisted"
-# A failing origin query leaves the kernel alone instead of aborting.
+# flush echoes the notice; the file stays, the per-user stamp decides who has seen it.
+printf 'NVIDIA driver updated\nReboot before starting games.\nreboot\n' > "$state/notice"
+shown=$( auto=no; flush_notice )
+echo "$shown" | grep -q "^Notice from the last unattended run" && [ -s "$state/notice" ] && ok "flush echoes the notice and leaves it to the stamps" || boom "flush wrong: $shown"
+# A reboot notice is stale once the loaded module is the one on disk: dropped, not shown.
+notice_reboot_done() { return 0; }
+shown=$( auto=no; flush_notice )
+[ ! -s "$shown" ] && [ ! -f "$state/notice" ] && ok "reboot notice dropped once the reboot happened" || boom "stale reboot notice shown: $shown"
+notice_reboot_done() { return 1; }
+# The reboot check itself: loaded version against the on-disk one.
+real_cat() { command cat "$@"; }
+MOCK_MODINFO_VERSION=620.85.02; export MOCK_MODINFO_VERSION   # the driver on disk
+sysfs=$work/sys; mkdir -p "$sysfs/module/nvidia"
+printf '620.85.02\n' > "$sysfs/module/nvidia/version"
+cat() { if [ "$1" = "/sys/module/nvidia/version" ]; then real_cat "$sysfs/module/nvidia/version"; else real_cat "$@"; fi; }
+# shellcheck disable=SC1090
+source "$work/notice_reboot_done.sh"
+notice_reboot_done && ok "reboot done: loaded version equals the driver on disk" || boom "reboot check false negative"
+printf '620.85.03\n' > "$sysfs/module/nvidia/version"
+notice_reboot_done && boom "reboot check false positive (versions differ)" || ok "reboot not done while versions differ"
+unset -f cat
+# A failing origin query leaves the kernel alone instead of aborting: the audit runs
+# under the script's strict mode here, so a missing `|| true` would abort it.
 : > "$work/dnf.log"
-( MOCK_REPOQUERY_FAIL=1; export MOCK_REPOQUERY_FAIL; source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) > "$work/audit.out" 2>&1
+( set -eE; MOCK_REPOQUERY_FAIL=1; export MOCK_REPOQUERY_FAIL; source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) > "$work/audit.out" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] && [ ! -s "$work/dnf.log" ] && ok "origin query failure: run continues, kernel kept" || boom "origin query failure aborted (rc=$rc)"
 unset MOCK_REPOQUERY_FAIL
@@ -437,11 +475,19 @@ cat > "$work/rpm-db" <<'KERNELS'
 kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
 kernel-core-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
 KERNELS
+printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"   # running kernel = the one with the driver
 old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.9-100.fc45.x86_64
 : > "$work/dnf.log"
 prune_kernels >/dev/null
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 [ -z "$rem" ] && ok "driver-only update keeps the older kernel (two kernels kept)" || boom "pruned down to one kernel: $rem"
+cat >> "$work/rpm-db" <<'KERNELS'
+kernel-core-7.3.5-300.fc45.x86_64 7.3.5-300.fc45.x86_64 0:7.3.5-1
+KERNELS
+: > "$work/dnf.log"
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+echo "$rem" | grep -q '7.3.5' && ! echo "$rem" | grep -q '7.3.8' && ok "floor keeps only the newest other kernel" || boom "three-kernel floor wrong: $rem"
 
 echo "== --notice (desktop login) =="
 # The real script, run as a plain user with the state dir pointed at a temp dir.
@@ -452,7 +498,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'echo "notify-send: $*" >> "$0.calls"' > "$w
 NOTICE_CALLS=$work/notice-bin/notify-send.calls
 chmod +x "$work/notice-bin/notify-send"
 : > $NOTICE_CALLS
-run_notice() { HOME="$work/home" PATH="$work/notice-bin:$shims:/usr/bin:/bin" bash "$work/uns-notice.sh" --notice 2>&1; }
+run_notice() { env -u XDG_CACHE_HOME HOME="$work/home" PATH="$work/notice-bin:$shims:/usr/bin:/bin" bash "$work/uns-notice.sh" --notice 2>&1; }
 printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$work/state/notice"
 run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "login notice shown" || boom "login notice not shown"
 run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "same notice not shown twice" || boom "notice repeated"

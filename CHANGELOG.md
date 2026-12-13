@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-13
+
+Follow-up to the Fable review's third pass (`docs/reviews/fable-round3.md`).
+
+### Fixed
+
+- **A "reboot needed" notice is no longer deleted by the next night's run.** Notices now
+  carry a kind; a successful run clears only failure notices. A reboot notice stays until
+  the loaded NVIDIA module is the one on disk, then it is dropped instead of shown.
+- **A notice is shown once per user, however it is delivered.** The desktop-login entry
+  and the timer-run flush both go through the same per-user stamp, so the flush no longer
+  repeats what the login already showed, and a notice is no longer deleted while other
+  users have not seen it yet.
+- The kernel-pruning floor keeps the newest other kernel only, not every kernel.
+- The autostart directory is created before the autostart entry is written.
+- The stored notice is made readable for the users it will be shown to, whatever the root
+  umask is.
+
 ## [0.2.3] - 2026-12-13
 
 ### Fixed
