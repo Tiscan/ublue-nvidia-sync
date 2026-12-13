@@ -1,10 +1,12 @@
 # Changelog
 
 All notable changes to this project are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project does not cut
-version numbers yet, so entries are dated instead.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-13
 
 ### Added
 
@@ -43,7 +45,7 @@ version numbers yet, so entries are dated instead.
 - Deferral counter, newer-kernel audit and fallback-aware pruning coverage in `tests.sh`
   (34 tests, up from 19).
 
-## 2026-12-12 - Initial public release
+## [0.1.0] - 2026-12-12
 
 Hardened rewrite of the FortniteOnLinux script. The full findings-to-changes ledger
 is in [FIXES.md](FIXES.md); the short version:
