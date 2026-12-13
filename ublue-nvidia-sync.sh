@@ -77,7 +77,8 @@ if [ "$notice_only" = yes ]; then
         # An informational notice no longer matters after a week.
         [ "$kind" != info ] || [ -z "$(find "$notice" -mtime +7 2>/dev/null)" ] || continue
         mkdir -p "$cache" 2>/dev/null || exit 0
-        notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && touch "$stamp"
+        # A stamp that cannot be written must not stop the other kinds from being shown.
+        notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && { touch "$stamp" 2>/dev/null || true; }
     done
     exit 0
 fi
@@ -219,6 +220,9 @@ flush_notice() {
         home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)
         [ -n "$home" ] && [ -S "/run/user/$uid/bus" ] || continue
         # XDG_CACHE_HOME is cleared: the stamp must land in the user's cache, not root's.
+        # On a first install the installed copy does not exist yet (or is the old one);
+        # the login entry will show the notice later.
+        [ -x "$installed_script" ] || continue
         runuser -u "$user" -- env HOME="$home" XDG_CACHE_HOME= DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
             "$installed_script" --notice || true
     done < <(loginctl list-users --no-legend)
@@ -238,7 +242,7 @@ confirm() {
     [ "$auto" = no ] || error "$1 Needs an answer, run it by hand: sudo $installed_script"
     # Without a terminal the answer is no.
     read -rp "$1 [y/N] " answer < /dev/tty || answer=
-    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || error "Canceled, nothing was changed."
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || error "Canceled. Nothing from the driver update was changed; anything the run printed before this point stands."
 }
 
 # In timer mode, never swap kernel modules and userspace libraries under a live session:
@@ -499,6 +503,11 @@ prune_kernels() {
     fi
     for k in "${installed_versions[@]}"; do
         [[ " ${keep[*]} " == *" $k "* ]] && continue
+        # Kernels newer than the running one belong to audit_newer_kernels, which decides
+        # by origin and signature what may go. Pruning only ever removes older ones, so a
+        # kernel the audit left alone on purpose (a Koji build, one the user declined to
+        # remove) is not removed here as "old".
+        [ "$(printf '%s\n' "$old_kernel" "$k" | sort -V | tail -1)" = "$old_kernel" ] || continue
         # Queue only packages that are actually installed: one missing name in a
         # `dnf remove` set aborts the whole removal and pruning never happens.
         for name in kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra kernel-devel; do
@@ -507,7 +516,10 @@ prune_kernels() {
     done
     [ "${#pkgs[@]}" -gt 0 ] || return 0
     echo "Removing old kernels to keep /boot healthy: ${pkgs[*]}"
-    dnf -y remove "${pkgs[@]}" || echo "Warning: could not remove old kernels, /boot may fill up over time." >&2
+    # clean_requirements_on_remove off: only the kernel's own packages go, not packages that
+    # were pulled in as dependencies of a kernel-devel being removed.
+    dnf -y --setopt=clean_requirements_on_remove=False remove "${pkgs[@]}" \
+        || echo "Warning: could not remove old kernels, /boot may fill up over time." >&2
     return 0
 }
 
@@ -577,7 +589,7 @@ audit_newer_kernels() {
     # dnf remove takes dependents with it (kernel-devel-matched, third-party kmod builds
     # for that kernel); that is expected. Nothing outside this kernel's dependency tree
     # is allowed to be erased to resolve the removal: no --allowerasing.
-    if dnf -y remove "${pkgs[@]}"; then
+    if dnf -y --setopt=clean_requirements_on_remove=False remove "${pkgs[@]}"; then
         echo "Removed: ${stale[*]}"
         if [ "$auto" = yes ]; then
             notify_users "Removed a kernel without a driver" "Kernel ${stale[*]} is newer than the running one but uBlue has no NVIDIA driver for it. Removed it so the boot menu holds no driverless entry."
@@ -889,7 +901,10 @@ image_id=$(podman image inspect --format '{{.Id}}' "$image")
 if [ -n "$previous" ] && [ "$previous" != "$image_id" ]; then
     podman rmi "$previous" >/dev/null 2>&1 || true
 fi
-if [ "$repair" = no ] && [ "$(cat "$state/image" 2>/dev/null || true)" = "$image_id" ]; then
+# The signer check: kmod-nvidia removed by something else while the image is unchanged
+# must not read as "up to date" with no driver.
+if [ "$repair" = no ] && [ "$old_signer" = "$expected_signer" ] \
+    && [ "$(cat "$state/image" 2>/dev/null || true)" = "$image_id" ]; then
     echo "Already up to date."
     # A failure notice from an earlier night is stale once a run succeeds.
     clear_failure_notice   # a by-hand success retires it too
@@ -1063,7 +1078,8 @@ prune_kernels
 
 echo "Update finished! Kernel: $new_kernel, NVIDIA: $new_driver"
 echo "Reboot when ready, then check: nvidia-smi shows $new_driver and 'modinfo -F signer nvidia' shows '$expected_signer'."
-echo "The new kernel is the default. The old kernel is kept, but it has no NVIDIA driver anymore."
-echo "To boot the old kernel by default: grubby --set-default /boot/vmlinuz-$old_kernel"
+echo "The new kernel is the default. The old kernel is kept as a fallback, but it has no NVIDIA driver anymore."
 setup_automatic
+# A failure notice from an earlier night is stale now that the update has succeeded.
+clear_failure_notice
 [ "$auto" = no ] || notify_users "NVIDIA driver updated" "Reboot before starting games. Kernel $new_kernel, NVIDIA $new_driver." reboot

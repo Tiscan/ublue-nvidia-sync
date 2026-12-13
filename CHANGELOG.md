@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-13
+
+Follow-up to the Fable review's fifth pass (`docs/reviews/fable-round5.md`), which also
+re-examined the kernel handling: every scenario it constructed ends with the machine booting
+on a kernel with a working driver.
+
+### Fixed
+
+- **Pruning only removes kernels older than the running one.** Newer ones are the
+  newer-kernel audit's decision, so a kernel that audit left alone on purpose (a Koji
+  build, or one the user declined to remove) is no longer pruned minutes later as "old".
+- Kernel removal no longer also removes packages that were pulled in as dependencies
+  (`clean_requirements_on_remove=False`).
+- The image-unchanged fast path also checks that a Universal Blue driver is still
+  installed, so a driver removed by something else is not reported as "up to date".
+- A full successful update clears a failure notice from an earlier night.
+- A notice stamp that cannot be written no longer stops the other notices from being shown.
+- No hand-off to a logged-in user while the installed script does not exist yet.
+- Two messages were inaccurate: the final advice to boot the driverless old kernel by
+  default, and "nothing was changed" when cancelling after the run had already acted.
+
 ## [0.2.5] - 2026-12-13
 
 Follow-up to the Fable review's fourth pass (`docs/reviews/fable-round4.md`).

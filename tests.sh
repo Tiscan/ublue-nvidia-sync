@@ -127,6 +127,11 @@ chmod +x "$shims/dnf"
 
 cat > "$shims/loginctl" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = "list-users" ]; then
+    # MOCK_USERS lines: "<uid> <user> ..." like `loginctl list-users`
+    printf '%s\n' "${MOCK_USERS:-}" | sed '/^$/d'
+    exit 0
+fi
 if [ "$1" = "list-sessions" ]; then
     cat "${MOCK_SESSIONS:-/dev/null}"
     exit 0
@@ -229,6 +234,16 @@ mirror_case "modules-extra+devel installed -> all mirrored" \
 mirror_case "nothing extra installed -> nothing mirrored" "" kernel
 mirror_case "devel-matched only" "kernel-devel-matched-6.12.12-205.fc45.x86_64" kernel-devel-matched
 
+# The same modinfo shim, available early: with no MOCK_MODINFO it answers nothing.
+cat > "$shims/modinfo" <<'EOF'
+#!/usr/bin/env bash
+# MOCK_MODINFO lines: "<kver> <signer>"; no line = no module for that kernel.
+kver=""; while [ $# -gt 0 ]; do [ "$1" = "-k" ] && kver="$2"; shift; done
+[ -n "$kver" ] || { echo "${MOCK_MODINFO_VERSION:-}"; exit 0; }
+awk -v k="$kver" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "${MOCK_MODINFO:-/dev/null}"
+EOF
+chmod +x "$shims/modinfo"
+
 echo "== prune kernels =="
 expected_signer="ublue kernel"   # prune_kernels keeps the newest kernel signed by this
 prune_case() { # prune_case <desc> <expected-csv> <oldk> <newk> <db-lines "name version"...>
@@ -244,7 +259,7 @@ prune_case() { # prune_case <desc> <expected-csv> <oldk> <newk> <db-lines "name 
     source "$work/prune_kernels.sh"
     prune_kernels
     local got
-    got=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log" | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd,)
+    got=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log" | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd,)
     check "$desc" "$expected" "$got"
 }
 OLDK="6.12.10-200.fc45.x86_64"; NEWK="6.12.12-205.fc45.x86_64"; OLD2="6.11.1-100.fc45.x86_64"
@@ -342,8 +357,9 @@ notify_users() { echo "NOTIFY:$1"; }
 declare -p old_kernel old_signer expected_signer auto state MOCK_RPM_DB MOCK_MODINFO MOCK_REPOQUERY MOCK_DNF_LOG MOCK_GRUBBY_LOG MOCK_DEFAULT > "$work/audit-env.sh"
 setsid --wait bash -c 'source "$1"; source "$2"; audit_newer_kernels' _ "$work/audit-env.sh" "$work/audit_newer_kernels.sh" > "$work/audit.out" 2>&1 </dev/null
 [ ! -s "$work/dnf.log" ] && grep -q "Keeping them" "$work/audit.out" && ok "declining keeps the kernel and the run continues" || boom "decline path wrong: $(tail -2 "$work/audit.out")"
+: > "$work/grubby.log"
 out=$( auto=yes; audit_newer_kernels )
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 echo "$rem" | grep -q 'kernel-core-7.3.9-100.fc45.x86_64' && echo "$rem" | grep -q 'kernel-modules-7.3.9' && ok "driverless newer kernel removed with its installed subpackages" || boom "stale kernel not removed: $rem"
 echo "$rem" | grep -q '7.3.8' && boom "RUNNING kernel in remove list!" || ok "running kernel untouched"
 echo "$rem" | grep -q '6.12' && boom "older kernel wrongly removed" || ok "older kernel not in scope"
@@ -396,6 +412,7 @@ rm -f "$state"/notice "$state"/notice.*
 # A later failure cannot overwrite the pending reboot notice, and a success clears the
 # failure only (the scenario from review round 4).
 ( auto=yes; notify_users "uBlue NVIDIA Sync update failed" "Run it by hand." failure )
+[ -s "$state/notice.failure" ] && ok "a failure is written to its own file" || boom "failure notice file not written"
 clear_failure_notice
 [ ! -f "$state/notice.failure" ] && [ -s "$state/notice.reboot" ] && ok "failure kept apart; success clears only the failure" || boom "reboot notice lost or failure kept"
 printf 'uBlue NVIDIA Sync update failed\nRun it by hand.\n' > "$state/notice.failure"
@@ -441,6 +458,47 @@ notice_reboot_done && boom "reboot check false positive (versions differ)" || ok
 : > "$sysfs/module/nvidia/version"
 notice_reboot_done && boom "reboot check true with no module loaded" || ok "no module loaded: reboot not treated as done"
 unset -f cat
+# The hand-off loop: one user with a session bus gets --notice as that user, with their
+# own home and no inherited XDG_CACHE_HOME; a failed lookup or no socket means no hand-off.
+sed "s|/run/user/|$work/run/user/|g" "$work/flush_notice.sh" > "$work/flush-local.sh"
+mkdir -p "$work/run/user/1000"
+python3 -c "import socket,os,sys; p=sys.argv[1]; os.path.exists(p) and os.unlink(p); s=socket.socket(socket.AF_UNIX); s.bind(p)" "$work/run/user/1000/bus"
+cat > "$shims/getent" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${MOCK_GETHENT_FAIL:-}" ] || exit 2
+printf '%s\n' "$MOCK_GETHENT"
+EOF
+chmod +x "$shims/getent"
+cat > "$shims/runuser" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_RUNUSER_LOG:-/dev/null}"
+exit 0
+EOF
+chmod +x "$shims/runuser"
+printf '#!/bin/sh\nexit 0\n' > "$work/fake-notice"; chmod +x "$work/fake-notice"
+export MOCK_USERS="1000 alice" MOCK_RUNUSER_LOG="$work/runuser.log"
+# Same columns as a real passwd entry: name, password, uid, gid, gecos, home, shell.
+export MOCK_GETHENT="alice:x:1000:1000:Alice:$work/home-alice:/bin/bash"
+printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$state/notice.reboot"
+: > "$work/runuser.log"
+( set -eE; installed_script="$work/fake-notice"; source "$work/flush-local.sh"; flush_notice ) > "$work/flush.out" 2>&1
+rc=$?
+line=$(head -1 "$work/runuser.log")
+[ "$rc" -eq 0 ] && echo "$line" | grep -q -- "HOME=$work/home-alice" && echo "$line" | grep -q -- "XDG_CACHE_HOME= " && echo "$line" | grep -q -- "$work/fake-notice --notice" \
+    && ok "notice handed to the logged-in user as that user, cache path not inherited" || boom "hand-off wrong (rc=$rc): $line"
+: > "$work/runuser.log"
+( set -eE; installed_script=/nonexistent; source "$work/flush-local.sh"; flush_notice ) >/dev/null 2>&1
+[ ! -s "$work/runuser.log" ] && ok "no hand-off while the installed script does not exist" || boom "hand-off to a missing script"
+: > "$work/runuser.log"
+( set -eE; MOCK_GETHENT_FAIL=1; export MOCK_GETHENT_FAIL; installed_script="$work/fake-notice"; source "$work/flush-local.sh"; flush_notice ) > "$work/flush.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && [ ! -s "$work/runuser.log" ] && ok "a failed home lookup skips the user without aborting" || boom "failed getent aborted the flush (rc=$rc)"
+rm -f "$work/run/user/1000/bus"
+: > "$work/runuser.log"
+( set -eE; installed_script="$work/fake-notice"; source "$work/flush-local.sh"; flush_notice ) >/dev/null 2>&1
+[ ! -s "$work/runuser.log" ] && ok "no hand-off without a session bus" || boom "hand-off without a session bus"
+unset MOCK_USERS MOCK_RUNUSER_LOG MOCK_GETHENT MOCK_GETHENT_FAIL
+rm -f "$state/notice.reboot"
 # A failing origin query leaves the kernel alone instead of aborting: the audit runs
 # under the script's strict mode here, so a missing `|| true` would abort it.
 : > "$work/dnf.log"
@@ -463,7 +521,7 @@ printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 source "$work/prune_kernels.sh"
 old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.10-200.fc45.x86_64
 prune_kernels >/dev/null
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.8' && boom "kernel with a working driver was pruned" || ok "newest kernel with a driver kept"
 echo "$rem" | grep -q '7.3.9' && boom "running kernel pruned" || ok "running (driverless) kernel still kept"
 [ -z "$rem" ] && ok "nothing else to prune" || boom "unexpected removal: $rem"
@@ -471,8 +529,22 @@ echo "$rem" | grep -q '7.3.9' && boom "running kernel pruned" || ok "running (dr
 printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 : > "$work/dnf.log"
 prune_kernels >/dev/null
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.8' && ok "older driverless kernel pruned normally" || boom "expected prune did not happen: $rem"
+# A newer kernel the audit left alone (Koji build, or the user declined) is never pruned
+# as "old": pruning only looks below the running kernel.
+cat > "$work/rpm-db" <<'KERNELS'
+kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
+kernel-core-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
+kernel-core-7.3.10-200.fc45.x86_64 7.3.10-200.fc45.x86_64 0:7.3.10-1
+KERNELS
+printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"
+old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.11-100.fc45.x86_64
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
+echo "$rem" | grep -q '7.3.8' && ! echo "$rem" | grep -q '7.3.10' && ok "newer kernel left alone by the audit is not pruned" || boom "prune touched a newer kernel or kept the old one: $rem"
+grep -q "clean_requirements_on_remove=False" "$work/dnf.log" && ok "kernel removal keeps dependencies that were pulled in" || boom "clean_requirements_on_remove not disabled"
 # Pre-flight (/boot low, before the transaction): the new kernel is not installed yet.
 # It counts as kept, so the old kernel IS pruned here (otherwise /boot never gets room).
 cat > "$work/rpm-db" <<'KERNELS'
@@ -483,7 +555,7 @@ printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 : > "$work/dnf.log"
 old_kernel=7.3.8-300.fc45.x86_64 new_kernel=7.3.9-100.fc45.x86_64
 prune_kernels >/dev/null
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.7' && ok "pre-flight prunes the old kernel when the new one is incoming" || boom "pre-flight prune pruned nothing (regression)"
 # Driver-only update: running kernel = new kernel, driver replaced and never booted. The
 # older kernel must stay so the machine keeps two kernels.
@@ -495,19 +567,21 @@ printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"   # running kern
 old_kernel=7.3.9-100.fc45.x86_64 new_kernel=7.3.9-100.fc45.x86_64
 : > "$work/dnf.log"
 prune_kernels >/dev/null
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 [ -z "$rem" ] && ok "driver-only update keeps the older kernel (two kernels kept)" || boom "pruned down to one kernel: $rem"
 cat >> "$work/rpm-db" <<'KERNELS'
 kernel-core-7.3.5-300.fc45.x86_64 7.3.5-300.fc45.x86_64 0:7.3.5-1
 KERNELS
 : > "$work/dnf.log"
 prune_kernels >/dev/null
-rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+rem=$(sed -n 's/^dnf -y --setopt=clean_requirements_on_remove=False remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.5' && ! echo "$rem" | grep -q '7.3.8' && ok "floor keeps only the newest other kernel" || boom "three-kernel floor wrong: $rem"
 
 echo "== --notice (desktop login) =="
 # The real script, run as a plain user with the state dir pointed at a temp dir.
-sed "s|^state=/var/lib/ublue-nvidia-sync\$|state=$work/state|" "$here/ublue-nvidia-sync.sh" > "$work/uns-notice.sh"
+sed -e "s|^state=/var/lib/ublue-nvidia-sync\$|state=$work/state|" -e "s|/sys/module/nvidia/version|$work/nvidia-version|g" \
+    "$here/ublue-nvidia-sync.sh" > "$work/uns-notice.sh"
+: > "$work/nvidia-version"   # no module loaded
 mkdir -p "$work/state" "$work/home/.cache" "$work/notice-bin"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "notify-send: $*" >> "$0.calls"' > "$work/notice-bin/notify-send"
 NOTICE_CALLS=$work/notice-bin/notify-send.calls
@@ -529,6 +603,27 @@ sleep 1; printf 'NVIDIA driver updated\nReboot before starting games. Kernel 7.3
 run_notice; [ "$(count)" -eq $((c + 3)) ] && ok "a new notice is shown" || boom "new notice not shown"
 rm -f "$work/state"/notice.*; run_notice; [ "$(count)" -eq $((c + 3)) ] && ok "no notice files: silent" || boom "shown without a notice"
 grep -q '^Exec=\$installed_script --notice$' "$here/ublue-nvidia-sync.sh" && ok "autostart Exec is a plain path and flag" || boom "autostart Exec is not plain"
+# The reboot branch of --notice: shown while the loaded module is older than the driver on
+# disk, skipped once they are equal.
+c=$(count)
+printf '620.85.01\n' > "$work/nvidia-version"   # loaded: the previous driver
+MOCK_MODINFO_VERSION=620.85.02   # on disk: the new one
+export MOCK_MODINFO_VERSION
+printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$work/state/notice.reboot"
+run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "reboot notice shown while the reboot is pending" || boom "pending reboot notice not shown"
+rm -f "$work/home/.cache/ublue-nvidia-sync.seen.reboot"
+printf '620.85.02\n' > "$work/nvidia-version"   # rebooted: loaded = on disk
+run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "reboot notice skipped once the reboot happened" || boom "reboot notice shown after the reboot"
+rm -f "$work/state/notice.reboot"
+# An info notice older than a week is skipped; a fresh one is shown.
+c=$(count)
+printf 'Removed a kernel\nKernel 7.3.10.\n' > "$work/state/notice.info"
+touch -d "10 days ago" "$work/state/notice.info"
+run_notice; [ "$(count)" -eq "$c" ] && ok "info notice older than a week is skipped" || boom "old info notice shown"
+printf 'Removed a kernel\nKernel 7.3.10.\n' > "$work/state/notice.info"
+run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "fresh info notice shown" || boom "fresh info notice not shown"
+rm -f "$work/state"/notice.* "$work/home/.cache"/ublue-nvidia-sync.seen.*
+unset MOCK_MODINFO_VERSION
 
 echo
 echo "Passed: $pass  Failed: $fail"
