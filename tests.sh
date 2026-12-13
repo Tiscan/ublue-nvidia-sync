@@ -49,6 +49,8 @@ open(os.path.join(out, 'deferral.sh'), 'w').write(
     block(r'^if \[ "\$auto" = yes \] && interactive_session; then$', r'^rm -f "\$state/deferrals"$'))
 open(os.path.join(out, 'audit_newer_kernels.sh'), 'w').write(
     block(r'^audit_newer_kernels\(\)', r'^\}$'))
+open(os.path.join(out, 'notify_users.sh'), 'w').write(
+    block(r'^notify_users\(\)', r'^\}$'))
 open(os.path.join(out, 'flush_notice.sh'), 'w').write(
     block(r'^flush_notice\(\)', r'^\}$'))
 PY
@@ -113,7 +115,7 @@ chmod +x "$shims/rpm"
 
 cat > "$shims/dnf" <<EOF
 #!/usr/bin/env bash
-[ "\$1" = "repoquery" ] && { printf '%s\n' "\$MOCK_REPOQUERY" ; exit 0; }
+[ "\$1" = "repoquery" ] && { [ -z "\${MOCK_REPOQUERY_FAIL:-}" ] || exit 1; printf '%s\n' "\$MOCK_REPOQUERY" ; exit 0; }
 echo "dnf \$*" >> "\$MOCK_DNF_LOG"
 exit 0
 EOF
@@ -279,6 +281,8 @@ interactive_session && boom "ssh-only session false positive" || ok "ssh-only se
 
 echo "== deferral counter =="
 state="$work/state"; export state
+# shellcheck disable=SC1090
+source "$work/flush_notice.sh"
 installed_script=/usr/local/sbin/ublue-nvidia-sync; export installed_script
 # The block ends with exit 0 in the branch, so run it in a subshell and keep counting.
 interactive_session() { return 0; }
@@ -329,6 +333,9 @@ confirm() { :; }
 notify_users() { echo "NOTIFY:$1"; }
 : > "$work/dnf.log"; : > "$work/grubby.log"
 audit_newer_kernels > "$work/audit.out" 2>&1 || boom "audit function failed"
+# By hand with "no" on the prompt (no terminal here): nothing is removed and the run goes on.
+[ ! -s "$work/dnf.log" ] && grep -q "Keeping them" "$work/audit.out" && ok "declining keeps the kernel and the run continues" || boom "decline path wrong: $(cat "$work/audit.out" | tail -2)"
+out=$( auto=yes; audit_newer_kernels )
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 echo "$rem" | grep -q 'kernel-core-7.3.9-100.fc45.x86_64' && echo "$rem" | grep -q 'kernel-modules-7.3.9' && ok "driverless newer kernel removed with its installed subpackages" || boom "stale kernel not removed: $rem"
 echo "$rem" | grep -q '7.3.8' && boom "RUNNING kernel in remove list!" || ok "running kernel untouched"
@@ -356,18 +363,37 @@ echo "$out" | grep -q "^NOTIFY:" && grep -q "remove" "$work/dnf.log" && ok "auto
 
 # Under a working RPM Fusion driver the default is NOT moved (M2).
 old_signer="fedoraca"
-: > "$work/grubby.log"
+MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64; export MOCK_DEFAULT
+: > "$work/grubby.log"; : > "$work/dnf.log"
 ( source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) >/dev/null 2>&1
-[ ! -s "$work/grubby.log" ] && ok "RPM Fusion driver: default not moved" || boom "default moved under an RPM Fusion driver"
+[ ! -s "$work/grubby.log" ] && ok "RPM Fusion driver: default not moved (default was on the newer kernel)" || boom "default moved under an RPM Fusion driver"
+# And the same data under uBlue: removal is offered only with the uBlue driver; under RPM
+# Fusion nothing is removed.
+( source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) > "$work/audit.out" 2>&1
+[ ! -s "$work/dnf.log" ] && grep -q "left in place" "$work/audit.out" && ok "RPM Fusion driver: newer kernel left in place" || boom "kernel removed under an RPM Fusion driver"
+: > "$work/dnf.log"
+unset MOCK_DEFAULT
 old_signer="ublue kernel"
 # The notice left by an unattended run is shown once at the next desk run.
 source "$work/flush_notice.sh" 2>/dev/null || { echo "extraction of flush_notice missing"; }
-notify_users() { if [ "$auto" = yes ]; then mkdir -p "$state"; printf '%s\n%s\n' "$1" "$2" > "$state/notice"; else echo "SHOWN:$2"; fi; }
+# shellcheck disable=SC1090
+source "$work/notify_users.sh"   # the real function (no notify-send here: it persists, then returns)
+persist_notice=yes
 rm -f "$state/notice"
 ( auto=yes; notify_users "NVIDIA driver updated" "Reboot before starting games." )
 [ -s "$state/notice" ] && ok "timer notification is kept on disk" || boom "timer notification not persisted"
 shown=$( auto=no; flush_notice )
+echo "$shown" | grep -q "^Notice from the last unattended run" && ok "flush echoes the notice to the terminal" || boom "flush did not echo"
 echo "$shown" | grep -q "Reboot before starting games" && [ ! -f "$state/notice" ] && ok "kept notification is shown once and cleared" || boom "notice not flushed: $shown"
+# Live messages (shown at the desk) are not stored and replayed.
+( auto=yes; persist_notice=no notify_users "Updates are waiting" "skipped 4 days" )
+[ ! -f "$state/notice" ] && ok "message shown live is not stored again" || boom "live message persisted"
+# A failing origin query leaves the kernel alone instead of aborting.
+: > "$work/dnf.log"
+( MOCK_REPOQUERY_FAIL=1; export MOCK_REPOQUERY_FAIL; source "$work/audit_newer_kernels.sh"; audit_newer_kernels ) > "$work/audit.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && [ ! -s "$work/dnf.log" ] && ok "origin query failure: run continues, kernel kept" || boom "origin query failure aborted (rc=$rc)"
+unset MOCK_REPOQUERY_FAIL
 
 echo "== prune never leaves a single kernel =="
 # Running a driverless newer kernel: the older kernel with the driver must survive.
@@ -393,6 +419,18 @@ printf '7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
 prune_kernels >/dev/null
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 echo "$rem" | grep -q '7.3.8' && ok "older driverless kernel pruned normally" || boom "expected prune did not happen: $rem"
+# Pre-flight (/boot low, before the transaction): the new kernel is not installed yet.
+# It counts as kept, so the old kernel IS pruned here (otherwise /boot never gets room).
+cat > "$work/rpm-db" <<'KERNELS'
+kernel-core-7.3.7-300.fc45.x86_64 7.3.7-300.fc45.x86_64 0:7.3.7-1
+kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
+KERNELS
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"
+old_kernel=7.3.8-300.fc45.x86_64 new_kernel=7.3.9-100.fc45.x86_64
+prune_kernels >/dev/null
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+echo "$rem" | grep -q '7.3.7' && ok "pre-flight prunes the old kernel when the new one is incoming" || boom "pre-flight prune pruned nothing (regression)"
 # Driver-only update: running kernel = new kernel, driver replaced and never booted. The
 # older kernel must stay so the machine keeps two kernels.
 cat > "$work/rpm-db" <<'KERNELS'

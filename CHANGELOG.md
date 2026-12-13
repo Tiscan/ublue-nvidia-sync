@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+Follow-up to the Fable review's second pass (`docs/reviews/fable-round2.md`), which found
+one regression and an incomplete fix in 0.2.1.
+
+### Fixed
+
+- **Regression from 0.2.1: the `/boot` pre-flight prune pruned nothing.** The two-kernel
+  floor counted only installed kernels, and the pre-flight runs before the new kernel is
+  installed. The incoming kernel now counts as kept.
+- **The kept notification is shown at desktop login.** An autostart entry shows it once per
+  user; the timer-run flush only worked for people who are logged in when the timer fires.
+  It is removed by `--restore`. A by-hand run also prints it to the terminal.
+- **Live messages are no longer stored and replayed.** The "still logged in" nag was saved
+  and shown again later, including after the update had applied.
+- **A successful unattended run clears a stale failure notice.**
+- **A failing kernel-origin query no longer aborts the run**; the kernel is left alone.
+- **Under a working RPM Fusion driver, newer kernels are never removed** and the boot
+  default is not moved. Declining the removal prompt keeps the kernel and continues the
+  update instead of aborting it.
+
 ## [0.2.1] - 2026-12-13
 
 Fixes from a third independent review (Claude Fable 5.2, `docs/reviews/fable-review.md`).

@@ -122,28 +122,36 @@ for dev in /sys/bus/pci/devices/*; do
 done
 [ "$nvidia_gpu" = yes ] || error "No NVIDIA GPU found. AMD and Intel GPUs do not need this script, see https://deandark.me/FortniteOnLinux/#amd"
 
+# Shown at the desk (persist_notice=no): live, not stored for later.
+persist_notice=yes
+
 # Desktop notification for everyone logged in, used by the timer.
 notify_users() {
     local uid user
+    # A timer run only happens with nobody logged in, so this notification reaches an
+    # empty room. Keep it on disk: it is shown at the next desktop login (autostart
+    # entry), at the next timer run that finds someone logged in, or on a by-hand run.
+    if [ "$auto" = yes ] && [ "$persist_notice" = yes ]; then
+        mkdir -p "$state"
+        printf '%s\n%s\n' "$1" "$2" > "$state/notice"
+    fi
     command -v notify-send >/dev/null || return 0
     while read -r uid user _; do
         [ -S "/run/user/$uid/bus" ] || continue
         runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
             notify-send -u critical -a "uBlue NVIDIA Sync" "$1" "$2" || true
     done < <(loginctl list-users --no-legend)
-    # A timer run only happens with nobody logged in, so this notification reaches an
-    # empty room. Keep the last one on disk; flush_notice shows it at the next run that
-    # happens while someone is at the desk.
-    if [ "$auto" = yes ]; then
-        mkdir -p "$state"
-        printf '%s\n%s\n' "$1" "$2" > "$state/notice"
-    fi
 }
 
-# Show a notification left by an unattended run, once.
+# Show a notification left by an unattended run, once. Always echoed as well: a by-hand
+# run over SSH, or a session without a notification daemon, must not lose it unseen.
 flush_notice() {
     [ -s "$state/notice" ] || return 0
-    notify_users "$(sed -n 1p "$state/notice")" "$(sed -n 2p "$state/notice")"
+    local title body
+    title=$(sed -n 1p "$state/notice")
+    body=$(sed -n 2p "$state/notice")
+    echo "Notice from the last unattended run: $title. $body"
+    persist_notice=no notify_users "$title" "$body"
     rm -f "$state/notice"
 }
 
@@ -215,6 +223,17 @@ ExecStart=$installed_script --auto
 TimeoutStartSec=2h
 Nice=10
 IOSchedulingClass=idle
+EOF
+    # Show a notice left by an unattended run at the next desktop login, once per user.
+    # The notice file is compared against a per-user stamp so it is shown exactly once.
+    # Quoted heredoc: every character below is literal, nothing is expanded here.
+    cat > /etc/xdg/autostart/ublue-nvidia-sync-notice.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=uBlue NVIDIA Sync notice
+Comment=Shows the result of the last unattended NVIDIA/kernel update
+X-GNOME-Autostart-enabled=true
+Exec=/bin/sh -c 'f=/var/lib/ublue-nvidia-sync/notice; s="${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia-sync.seen"; [ -s "$f" ] || exit 0; [ "$f" -nt "$s" ] || exit 0; notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$f")" "$(sed -n 2p "$f")" && touch "$s"'
 EOF
     cat > "/etc/systemd/system/$unit.timer" <<EOF
 [Unit]
@@ -332,7 +351,7 @@ setup_negativo17_key() {
 remove_automatic() {
     systemctl disable --now "$unit.timer" 2>/dev/null || true
     rm -f "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit.timer" "$repo_override" "$installed_script"
-    rm -f "$registries_d" "$cosign_key" "$nvidia_repo_key"
+    rm -f "$registries_d" "$cosign_key" "$nvidia_repo_key" /etc/xdg/autostart/ublue-nvidia-sync-notice.desktop
     # Restore the podman policy from the backup taken before the merge, then
     # ALWAYS run the surgical removal on the result: a backup written by the
     # old every-run copy logic already contains our entry, and restoring it
@@ -392,11 +411,14 @@ prune_kernels() {
     keep+=("${good[@]}")
     # Never prune down to a single kernel: after a driver-only update (new kernel = running
     # kernel) the keep list is one kernel whose driver was just replaced and never booted.
-    # Keep the newest other installed kernel as well.
+    # Keep the newest other installed kernel as well. A new kernel that is not installed
+    # yet (the /boot pre-flight runs before the transaction) counts as kept: the machine
+    # will have it a minute later, and otherwise nothing would ever be pruned there.
     local kept=0
     for k in "${installed_versions[@]}"; do
         [[ " ${keep[*]} " == *" $k "* ]] && kept=$((kept + 1))
     done
+    [ -z "${new_kernel:-}" ] || [[ " ${installed_versions[*]} " == *" $new_kernel "* ]] || kept=$((kept + 1))
     if [ "$kept" -lt 2 ]; then
         for k in "${installed_versions[@]}"; do
             [[ " ${keep[*]} " == *" $k "* ]] || keep+=("$k")   # ascending: the last one is the newest
@@ -436,7 +458,8 @@ audit_newer_kernels() {
         # Only kernels that came from the Fedora repos qualify. The RPM vendor does not
         # tell them apart: a Koji build someone installed on purpose carries the same one.
         local from
-        from=$(dnf repoquery --installed -q --qf '%{from_repo}\n' "kernel-core-$ver" 2>/dev/null | sed -n 1p)
+        # A failing query must take the "unknown origin" branch, not abort the run.
+        from=$(dnf repoquery --installed -q --qf '%{from_repo}\n' "kernel-core-$ver" 2>/dev/null | sed -n 1p || true)
         case "$from" in
             fedora|updates|updates-archive|anaconda) ;;
             *)
@@ -464,10 +487,19 @@ audit_newer_kernels() {
             rpm -q "$name-$ver" >/dev/null 2>&1 && pkgs+=("$name-$ver")
         done
     done
+    if [ "$old_signer" != "$expected_signer" ]; then
+        # Same gate as the boot default: under a working RPM Fusion driver a kernel
+        # without a module only waits for akmods to build one. Nothing to remove.
+        echo "Newer kernels without a Universal Blue module (left in place under the current driver): ${stale[*]}"
+        return 0
+    fi
     echo "Newer Fedora kernels without a Universal Blue driver: ${stale[*]}"
     echo "uBlue has not built the NVIDIA driver for them yet, so they cannot run this GPU."
     if [ "$auto" = no ]; then
-        confirm "Remove them? The current kernel $old_kernel stays; they come back once uBlue has a driver for them."
+        # Declining skips the removal; it must not abort the whole update.
+        local answer
+        read -rp "Remove them? The current kernel $old_kernel stays; they come back once uBlue has a driver for them. [y/N] " answer < /dev/tty || answer=
+        [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Keeping them; do not boot them until uBlue has a driver."; return 0; }
     fi
     # dnf remove takes dependents with it (kernel-devel-matched, third-party kmod builds
     # for that kernel); that is expected. Nothing outside this kernel's dependency tree
@@ -604,7 +636,8 @@ if [ "$auto" = yes ] && interactive_session; then
     echo "$deferrals" > "$state/deferrals"
     echo "A desktop session is active, skipping the unattended update for today ($deferrals in a row)."
     if [ "$deferrals" -ge 3 ]; then
-        notify_users "Updates are waiting" "Someone is always logged in, so the daily NVIDIA/kernel update has been skipped $deferrals days in a row. Log out overnight or run: sudo $installed_script"
+        # Shown live to someone at the desk; it must not be stored and shown again.
+        persist_notice=no notify_users "Updates are waiting" "Someone is always logged in, so the daily NVIDIA/kernel update has been skipped $deferrals days in a row. Log out overnight or run: sudo $installed_script"
     fi
     exit 0
 fi
@@ -783,6 +816,8 @@ if [ -n "$previous" ] && [ "$previous" != "$image_id" ]; then
 fi
 if [ "$repair" = no ] && [ "$(cat "$state/image" 2>/dev/null || true)" = "$image_id" ]; then
     echo "Already up to date."
+    # A failure notice from an earlier night is stale once a run succeeds.
+    [ "$auto" = no ] || rm -f "$state/notice"
     setup_automatic
     exit 0
 fi
@@ -820,6 +855,8 @@ fi
 if [ "$repair" = no ] && [ "$old_kernel" = "$new_kernel" ] && [ "$old_driver" = "$new_driver" ] && [ "$old_signer" = "$expected_signer" ]; then
     echo "Already up to date."
     mkdir -p "$state"
+    # A failure notice from an earlier night is stale once a run succeeds.
+    [ "$auto" = no ] || rm -f "$state/notice"
     echo "$image_id" > "$state/image"
     setup_automatic
     exit 0
