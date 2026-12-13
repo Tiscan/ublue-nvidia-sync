@@ -80,7 +80,8 @@ AmilieFOSS, tuned by deandark). The full findings-to-changes ledger is in
 Every logic block is covered by a test harness that extracts the code from the script at
 runtime ([tests.sh](tests.sh), [tests_policy.py](tests_policy.py)); see
 [docs/reviews/](docs/reviews/) for the two rounds of independent model red-team reviews that
-drove the fixes, and [docs/keys/](docs/keys/) for the pinned key material.
+drove the fixes, and [docs/keys/](docs/keys/) for the pinned key material. Changes are
+listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## AI disclosure
 
