@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-13
+
+Follow-up to the Fable review's fourth pass (`docs/reviews/fable-round4.md`).
+
+### Changed
+
+- **Notices are kept one per kind** (`notice.failure`, `notice.reboot`, `notice.info`
+  under the state directory), each with its own per-user stamp. Before, all kinds shared
+  one file, so a failure on the night after an update overwrote the still-pending reboot
+  notice and the following successful run then cleared it.
+
+### Fixed
+
+- A by-hand run that succeeds now retires a failure notice too, not only an unattended run.
+- An informational notice retires after a week instead of being shown to whoever logs in
+  months later.
+- A failing home-directory lookup for a logged-in user no longer aborts the run.
+- The notice hand-off to a logged-in user no longer inherits root's `XDG_CACHE_HOME`, so
+  the stamp always lands in that user's cache and the notice is not shown twice.
+- Notices left by versions up to 0.2.4 (a single file without a kind) are removed and
+  not shown.
+
 ## [0.2.4] - 2026-12-13
 
 Follow-up to the Fable review's third pass (`docs/reviews/fable-round3.md`).

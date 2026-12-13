@@ -59,17 +59,26 @@ esac
 # --notice: started from /etc/xdg/autostart at desktop login, as the logged-in user, so no
 # root, no lock and nothing else. Shows the notice an unattended run left behind, once per
 # user: the per-user stamp records that this exact notice file was already shown.
+# Notices live one per kind ($state/notice.<kind>: failure, reboot, info) so that a
+# failure can never overwrite a reboot that is still pending. Each has its own stamp.
 if [ "$notice_only" = yes ]; then
-    notice=$state/notice
-    stamp=${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia-sync.seen
-    [ -s "$notice" ] && [ -r "$notice" ] && [ "$notice" -nt "$stamp" ] || exit 0
-    # The reboot this notice asked for has happened (the loaded module is the one on
-    # disk): nothing to show. Inlined: the functions below are not defined yet.
-    loaded=$(cat /sys/module/nvidia/version 2>/dev/null || true)
-    [ "$(sed -n 3p "$notice")" = reboot ] && [ -n "$loaded" ] && [ "$loaded" = "$(modinfo -F version nvidia 2>/dev/null || true)" ] && exit 0
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}
     command -v notify-send >/dev/null || exit 0
-    mkdir -p "${stamp%/*}" 2>/dev/null || exit 0
-    notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && touch "$stamp"
+    for kind in failure reboot info; do
+        notice=$state/notice.$kind
+        stamp=$cache/ublue-nvidia-sync.seen.$kind
+        [ -s "$notice" ] && [ -r "$notice" ] && [ "$notice" -nt "$stamp" ] || continue
+        # The reboot this notice asked for has happened (the loaded module is the one on
+        # disk): nothing to show. Inlined: the functions below are not defined yet.
+        if [ "$kind" = reboot ]; then
+            loaded=$(cat /sys/module/nvidia/version 2>/dev/null || true)
+            [ -n "$loaded" ] && [ "$loaded" = "$(modinfo -F version nvidia 2>/dev/null || true)" ] && continue
+        fi
+        # An informational notice no longer matters after a week.
+        [ "$kind" != info ] || [ -z "$(find "$notice" -mtime +7 2>/dev/null)" ] || continue
+        mkdir -p "$cache" 2>/dev/null || exit 0
+        notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && touch "$stamp"
+    done
     exit 0
 fi
 
@@ -147,7 +156,7 @@ done
 persist_notice=yes
 
 # Desktop notification for everyone logged in, used by the timer.
-# $3 (optional) is the kind of notice kept on disk: "failure" or "reboot".
+# $3 (optional) names the kind kept on disk: "failure", "reboot" or "info".
 notify_users() {
     local uid user
     # A timer run only happens with nobody logged in, so this notification reaches an
@@ -155,9 +164,9 @@ notify_users() {
     # (autostart entry) and at the next run that finds someone logged in.
     if [ "$auto" = yes ] && [ "$persist_notice" = yes ]; then
         mkdir -p "$state"
-        printf '%s\n%s\n%s\n' "$1" "$2" "${3:-}" > "$state/notice"
+        printf '%s\n%s\n' "$1" "$2" > "$state/notice.${3:-info}"
         # Readable by the users who will be shown it, whatever the root umask is.
-        chmod 755 "$state"; chmod 644 "$state/notice"
+        chmod 755 "$state"; chmod 644 "$state"/notice.*
     fi
     command -v notify-send >/dev/null || return 0
     while read -r uid user _; do
@@ -178,28 +187,39 @@ notice_reboot_done() {
 
 # A successful run retires a failure notice from an earlier night. Nothing else: a
 # "reboot needed" notice stays until the reboot (see notice_reboot_done), and an
-# informational one until it has been shown or replaced.
+# informational one until it is a week old.
 clear_failure_notice() {
-    [ "$(sed -n 3p "$state/notice" 2>/dev/null)" = failure ] && rm -f "$state/notice"
+    rm -f "$state/notice.failure"
     return 0
 }
 
-# Show a notification left by an unattended run. Always echoed: a by-hand run over SSH, or
-# a session without a notification daemon, must not lose it unseen. Every logged-in user
-# gets it through the same --notice path as the desktop login, so the per-user stamp
-# makes it exactly once per user however many times this runs.
+# Show the notifications left by unattended runs. Always echoed: a by-hand run over SSH,
+# or a session without a notification daemon, must not lose them unseen. Every logged-in
+# user gets them through the same --notice path as the desktop login, so the per-user
+# stamp makes each one exactly once per user however many times this runs.
 flush_notice() {
-    [ -s "$state/notice" ] || return 0
-    local uid user home
-    if [ "$(sed -n 3p "$state/notice")" = reboot ] && notice_reboot_done; then
-        rm -f "$state/notice"
-        return 0
-    fi
-    echo "Notice from the last unattended run: $(sed -n 1p "$state/notice"). $(sed -n 2p "$state/notice")"
+    # Formats up to 0.2.4: one two- or three-line file with no kind in its name.
+    rm -f "$state/notice"
+    local kind notice uid user home
+    for kind in failure reboot info; do
+        notice=$state/notice.$kind
+        [ -s "$notice" ] || continue
+        if [ "$kind" = reboot ] && notice_reboot_done; then
+            rm -f "$notice"
+            continue
+        fi
+        if [ "$kind" = info ] && [ -n "$(find "$notice" -mtime +7 2>/dev/null)" ]; then
+            rm -f "$notice"
+            continue
+        fi
+        echo "Notice from the last unattended run: $(sed -n 1p "$notice"). $(sed -n 2p "$notice")"
+    done
     while read -r uid user _; do
-        home=$(getent passwd "$user" | cut -d: -f6)
+        # A lookup that fails (an account removed while its session lingers) is "no home".
+        home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)
         [ -n "$home" ] && [ -S "/run/user/$uid/bus" ] || continue
-        runuser -u "$user" -- env HOME="$home" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        # XDG_CACHE_HOME is cleared: the stamp must land in the user's cache, not root's.
+        runuser -u "$user" -- env HOME="$home" XDG_CACHE_HOME= DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
             "$installed_script" --notice || true
     done < <(loginctl list-users --no-legend)
 }
@@ -806,7 +826,7 @@ for pending_kernel in "${pending_kernels[@]}"; do
     fi
     # The default kernel is safe; the newest driver simply waits for a reboot.
     echo "The last update for kernel $pending_kernel waits for a reboot (the default kernel $default_kernel has a working driver)."
-    [ "$auto" = no ] || clear_failure_notice
+    clear_failure_notice   # a by-hand success retires it too
     setup_automatic
     exit 0
 done
@@ -817,7 +837,7 @@ if [ "$repair" = yes ] \
     # back by hand): the repair is one grubby call, no network or transaction needed.
     grubby --set-default "/boot/vmlinuz-$pending_kernel"
     echo "Repaired: the default boot kernel is now $pending_kernel, whose driver and initramfs are intact."
-    [ "$auto" = no ] || clear_failure_notice
+    clear_failure_notice   # a by-hand success retires it too
     setup_automatic
     exit 0
 fi
@@ -872,7 +892,7 @@ fi
 if [ "$repair" = no ] && [ "$(cat "$state/image" 2>/dev/null || true)" = "$image_id" ]; then
     echo "Already up to date."
     # A failure notice from an earlier night is stale once a run succeeds.
-    [ "$auto" = no ] || clear_failure_notice
+    clear_failure_notice   # a by-hand success retires it too
     setup_automatic
     exit 0
 fi
@@ -911,7 +931,7 @@ if [ "$repair" = no ] && [ "$old_kernel" = "$new_kernel" ] && [ "$old_driver" = 
     echo "Already up to date."
     mkdir -p "$state"
     # A failure notice from an earlier night is stale once a run succeeds.
-    [ "$auto" = no ] || clear_failure_notice
+    clear_failure_notice   # a by-hand success retires it too
     echo "$image_id" > "$state/image"
     setup_automatic
     exit 0

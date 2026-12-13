@@ -337,12 +337,11 @@ source "$work/audit_newer_kernels.sh"
 confirm() { :; }
 notify_users() { echo "NOTIFY:$1"; }
 : > "$work/dnf.log"; : > "$work/grubby.log"
-audit_newer_kernels > "$work/audit.out" 2>&1 || boom "audit function failed"
-# By hand with "no" on the prompt (no controlling terminal under setsid): nothing is
-# removed and the run goes on.
+# By hand, detached from any terminal so the prompt reads "no": nothing is removed
+# and the run goes on.
 declare -p old_kernel old_signer expected_signer auto state MOCK_RPM_DB MOCK_MODINFO MOCK_REPOQUERY MOCK_DNF_LOG MOCK_GRUBBY_LOG MOCK_DEFAULT > "$work/audit-env.sh"
 setsid --wait bash -c 'source "$1"; source "$2"; audit_newer_kernels' _ "$work/audit-env.sh" "$work/audit_newer_kernels.sh" > "$work/audit.out" 2>&1 </dev/null
-[ ! -s "$work/dnf.log" ] && grep -q "Keeping them" "$work/audit.out" && ok "declining keeps the kernel and the run continues" || boom "decline path wrong: $(cat "$work/audit.out" | tail -2)"
+[ ! -s "$work/dnf.log" ] && grep -q "Keeping them" "$work/audit.out" && ok "declining keeps the kernel and the run continues" || boom "decline path wrong: $(tail -2 "$work/audit.out")"
 out=$( auto=yes; audit_newer_kernels )
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 echo "$rem" | grep -q 'kernel-core-7.3.9-100.fc45.x86_64' && echo "$rem" | grep -q 'kernel-modules-7.3.9' && ok "driverless newer kernel removed with its installed subpackages" || boom "stale kernel not removed: $rem"
@@ -382,8 +381,8 @@ MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64; export MOCK_DEFAULT
 : > "$work/dnf.log"
 unset MOCK_DEFAULT
 old_signer="ublue kernel"
-# The notice an unattended run leaves behind: stored with a kind, shown once per user
-# through --notice's stamp, retired only when it is really stale.
+# The notices an unattended run leaves behind: one file per kind, shown once per user
+# through --notice's stamp, retired only when really stale.
 # shellcheck disable=SC1090
 source "$work/notify_users.sh"   # the real function (no notify-send here: it stores, then returns)
 # shellcheck disable=SC1090
@@ -391,39 +390,56 @@ source "$work/clear_failure_notice.sh"
 # shellcheck disable=SC1090
 source "$work/notice_reboot_done.sh"
 persist_notice=yes
-rm -f "$state/notice"
+rm -f "$state"/notice "$state"/notice.*
 ( auto=yes; notify_users "NVIDIA driver updated" "Reboot before starting games." reboot )
-[ -s "$state/notice" ] && [ "$(sed -n 3p "$state/notice")" = reboot ] && ok "timer notification is stored with its kind" || boom "timer notification not persisted"
-# A success clears only failure notices: the reboot notice must survive.
+[ -s "$state/notice.reboot" ] && ok "timer notification is stored under its kind" || boom "timer notification not persisted"
+# A later failure cannot overwrite the pending reboot notice, and a success clears the
+# failure only (the scenario from review round 4).
+( auto=yes; notify_users "uBlue NVIDIA Sync update failed" "Run it by hand." failure )
 clear_failure_notice
-[ -s "$state/notice" ] && ok "a successful run keeps the reboot notice" || boom "reboot notice deleted by a successful run"
-printf 'uBlue NVIDIA Sync update failed\nRun it by hand.\nfailure\n' > "$state/notice"
+[ ! -f "$state/notice.failure" ] && [ -s "$state/notice.reboot" ] && ok "failure kept apart; success clears only the failure" || boom "reboot notice lost or failure kept"
+printf 'uBlue NVIDIA Sync update failed\nRun it by hand.\n' > "$state/notice.failure"
 clear_failure_notice
-[ ! -f "$state/notice" ] && ok "a successful run clears a failure notice" || boom "failure notice not cleared"
+[ ! -f "$state/notice.failure" ] && ok "a successful run clears a failure notice" || boom "failure notice not cleared"
+clear_failure_notice && ok "clearing with no failure notice is harmless" || boom "clear crashed on missing file"
 # Live messages (shown at the desk) are not stored and replayed.
-rm -f "$state/notice"
 ( auto=yes; persist_notice=no notify_users "Updates are waiting" "skipped 4 days" )
-[ ! -f "$state/notice" ] && ok "message shown live is not stored again" || boom "live message persisted"
-# flush echoes the notice; the file stays, the per-user stamp decides who has seen it.
-printf 'NVIDIA driver updated\nReboot before starting games.\nreboot\n' > "$state/notice"
+ls "$state"/notice.info >/dev/null 2>&1 && boom "live message persisted" || ok "message shown live is not stored again"
+# flush echoes every notice; the files stay, the per-user stamps decide who has seen them.
 shown=$( auto=no; flush_notice )
-echo "$shown" | grep -q "^Notice from the last unattended run" && [ -s "$state/notice" ] && ok "flush echoes the notice and leaves it to the stamps" || boom "flush wrong: $shown"
-# A reboot notice is stale once the loaded module is the one on disk: dropped, not shown.
+n=$(echo "$shown" | grep -c "^Notice from the last unattended run")
+[ "$n" -eq 1 ] && [ -s "$state/notice.reboot" ] && ok "flush echoes each notice once and leaves it to the stamps" || boom "flush wrong ($n lines): $shown"
+# A reboot notice is stale once the loaded module is the one on disk: dropped, not echoed.
 notice_reboot_done() { return 0; }
 shown=$( auto=no; flush_notice )
-[ ! -s "$shown" ] && [ ! -f "$state/notice" ] && ok "reboot notice dropped once the reboot happened" || boom "stale reboot notice shown: $shown"
+[ -z "$shown" ] && [ ! -f "$state/notice.reboot" ] && ok "reboot notice dropped once the reboot happened" || boom "stale reboot notice echoed: $shown"
 notice_reboot_done() { return 1; }
+# An informational notice retires after a week.
+printf 'Removed a kernel\nKernel 7.3.9.\n' > "$state/notice.info"
+touch -d "10 days ago" "$state/notice.info"
+shown=$( auto=no; flush_notice )
+[ -z "$shown" ] && [ ! -f "$state/notice.info" ] && ok "info notice retires after a week" || boom "old info notice kept: $shown"
+printf 'Removed a kernel\nKernel 7.3.9.\n' > "$state/notice.info"
+shown=$( auto=no; flush_notice )
+echo "$shown" | grep -q "Removed a kernel" && ok "fresh info notice is echoed" || boom "fresh info notice lost"
+# The old single-file format (up to 0.2.4) is removed, never shown.
+printf 'old\nold\n' > "$state/notice"
+( auto=no; flush_notice ) >/dev/null
+[ ! -f "$state/notice" ] && ok "legacy single-file notice removed" || boom "legacy notice kept"
+rm -f "$state"/notice.*
 # The reboot check itself: loaded version against the on-disk one.
 real_cat() { command cat "$@"; }
 MOCK_MODINFO_VERSION=620.85.02; export MOCK_MODINFO_VERSION   # the driver on disk
 sysfs=$work/sys; mkdir -p "$sysfs/module/nvidia"
-printf '620.85.02\n' > "$sysfs/module/nvidia/version"
 cat() { if [ "$1" = "/sys/module/nvidia/version" ]; then real_cat "$sysfs/module/nvidia/version"; else real_cat "$@"; fi; }
+printf '620.85.02\n' > "$sysfs/module/nvidia/version"
 # shellcheck disable=SC1090
 source "$work/notice_reboot_done.sh"
 notice_reboot_done && ok "reboot done: loaded version equals the driver on disk" || boom "reboot check false negative"
 printf '620.85.03\n' > "$sysfs/module/nvidia/version"
 notice_reboot_done && boom "reboot check false positive (versions differ)" || ok "reboot not done while versions differ"
+: > "$sysfs/module/nvidia/version"
+notice_reboot_done && boom "reboot check true with no module loaded" || ok "no module loaded: reboot not treated as done"
 unset -f cat
 # A failing origin query leaves the kernel alone instead of aborting: the audit runs
 # under the script's strict mode here, so a missing `|| true` would abort it.
@@ -494,17 +510,24 @@ echo "== --notice (desktop login) =="
 sed "s|^state=/var/lib/ublue-nvidia-sync\$|state=$work/state|" "$here/ublue-nvidia-sync.sh" > "$work/uns-notice.sh"
 mkdir -p "$work/state" "$work/home/.cache" "$work/notice-bin"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "notify-send: $*" >> "$0.calls"' > "$work/notice-bin/notify-send"
-# shellcheck disable=SC2034
 NOTICE_CALLS=$work/notice-bin/notify-send.calls
 chmod +x "$work/notice-bin/notify-send"
-: > $NOTICE_CALLS
+: > "$NOTICE_CALLS"
+# sysfs is not readable here, so the reboot comparison must be stubbed: the script reads
+# /sys/module/nvidia/version; the "reboot done" cases are covered by notice_reboot_done above.
 run_notice() { env -u XDG_CACHE_HOME HOME="$work/home" PATH="$work/notice-bin:$shims:/usr/bin:/bin" bash "$work/uns-notice.sh" --notice 2>&1; }
-printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$work/state/notice"
-run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "login notice shown" || boom "login notice not shown"
-run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "same notice not shown twice" || boom "notice repeated"
-sleep 1; printf 'Update failed\nRe-run by hand.\n' > "$work/state/notice"
-run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 2 ] && ok "a new notice is shown" || boom "new notice not shown"
-rm -f "$work/state/notice"; run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 2 ] && ok "no notice file: silent" || boom "shown without a notice"
+count() { real_cat "$NOTICE_CALLS" 2>/dev/null | wc -l | tr -d ' '; }
+printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$work/state/notice.reboot"
+c=$(count); run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "login notice shown" || boom "login notice not shown"
+run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "same notice not shown twice" || boom "notice repeated"
+# A failure arriving the same night is a separate slot: it is shown too, and the reboot
+# notice is not shown again (its stamp stands).
+printf 'uBlue NVIDIA Sync update failed\nRun it by hand.\n' > "$work/state/notice.failure"
+run_notice; [ "$(count)" -eq $((c + 2)) ] && ok "a second kind is shown; the first is not repeated" || boom "second notice wrong: $(count)"
+# A new reboot notice (file rewritten, newer than the stamp) is shown.
+sleep 1; printf 'NVIDIA driver updated\nReboot before starting games. Kernel 7.3.9.\n' > "$work/state/notice.reboot"
+run_notice; [ "$(count)" -eq $((c + 3)) ] && ok "a new notice is shown" || boom "new notice not shown"
+rm -f "$work/state"/notice.*; run_notice; [ "$(count)" -eq $((c + 3)) ] && ok "no notice files: silent" || boom "shown without a notice"
 grep -q '^Exec=\$installed_script --notice$' "$here/ublue-nvidia-sync.sh" && ok "autostart Exec is a plain path and flag" || boom "autostart Exec is not plain"
 
 echo
