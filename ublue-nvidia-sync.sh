@@ -24,6 +24,10 @@ auto=no
 opt=""
 state=/var/lib/ublue-nvidia-sync
 installed_script=/usr/local/sbin/ublue-nvidia-sync
+# The installed path as the filesystem really spells it. On some layouts /usr/local/sbin is
+# a link to /usr/local/bin, so comparing $0 (always readlink -f'd) against the literal
+# path never matches and the script tries to install the file onto itself.
+installed_real=$(readlink -f "$installed_script" 2>/dev/null || echo "$installed_script")
 # shellcheck disable=SC2100  # not arithmetic, a hyphenated unit name
 unit=ublue-nvidia-sync-update
 
@@ -174,7 +178,7 @@ setup_automatic() {
     # garbage as the update tool. Refuse instead of installing a broken timer.
     local self_source
     self_source=$(readlink -f "$0" 2>/dev/null || true)
-    if [ -n "$self_source" ] && [ -f "$self_source" ] && [ "$self_source" != "$installed_script" ]; then
+    if [ -n "$self_source" ] && [ -f "$self_source" ] && [ "$self_source" != "$installed_real" ]; then
         [ "$(head -c2 "$self_source" 2>/dev/null)" = '#!' ] \
             || error "Cannot self-install: '$0' is not a script file. Run it as: curl -o ublue-nvidia-sync.sh <url> && sudo ./ublue-nvidia-sync.sh"
         install -D -m 755 "$self_source" "$installed_script"
@@ -480,7 +484,7 @@ fi
 # the DNF kernel exclusion while the update itself has already been applied.
 # --restore does not install anything; --auto runs the installed copy.
 self_source=$(readlink -f "$0" 2>/dev/null || true)
-if [ "$self_source" != "$installed_script" ]; then
+if [ "$self_source" != "$installed_real" ]; then
     [ -n "$self_source" ] && [ -f "$self_source" ] \
         || error "Cannot run this way: the script must be a saved file so it can install itself. Save it first: curl -o ublue-nvidia-sync.sh <url> && sudo ./ublue-nvidia-sync.sh"
 fi
