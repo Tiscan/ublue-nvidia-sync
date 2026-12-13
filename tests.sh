@@ -45,6 +45,8 @@ open(os.path.join(out, 'prune_kernels.sh'), 'w').write(
     block(r'^prune_kernels\(\)', r'^\}$'))
 open(os.path.join(out, 'interactive_session.sh'), 'w').write(
     block(r'^interactive_session\(\)', r'^\}$'))
+open(os.path.join(out, 'deferral.sh'), 'w').write(
+    block(r'^if \[ "\$auto" = yes \] && interactive_session; then$', r'^rm -f "\$state/deferrals"$'))
 PY
 
 # ---------- shims ----------
@@ -265,6 +267,21 @@ interactive_session && boom "greeter session false positive (defers forever)" ||
 printf '3 1000 bob\n' > "$work/sessions"
 printf '3 Class=user\n' > "$work/sessions-meta"
 interactive_session && boom "ssh-only session false positive" || ok "ssh-only session not interactive"
+
+echo "== deferral counter =="
+state="$work/state"; export state
+installed_script=/usr/local/sbin/ublue-nvidia-sync; export installed_script
+# The block ends with exit 0 in the branch, so run it in a subshell and keep counting.
+interactive_session() { return 0; }
+notify_users() { echo "NOTIFY:$2"; }
+( auto=yes; source "$work/deferral.sh" ) >/dev/null
+( auto=yes; source "$work/deferral.sh" ) >/dev/null
+[ "$(cat "$state/deferrals")" = 2 ] && ok "two deferrals counted, no nag" || boom "deferral count wrong after two"
+out=$( auto=yes; source "$work/deferral.sh" )
+echo "$out" | grep -q "^NOTIFY:" && ok "third deferral notifies" || boom "no notification on the third deferral"
+# A run that gets past the check clears the counter.
+( auto=no; source "$work/deferral.sh" ) >/dev/null
+[ ! -f "$state/deferrals" ] && ok "counter cleared when the update proceeds" || boom "deferral counter not cleared"
 
 echo
 echo "Passed: $pass  Failed: $fail"

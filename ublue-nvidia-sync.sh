@@ -211,7 +211,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now "$unit.timer" 2>/dev/null
+    systemctl enable --now "$unit.timer"
     echo "Automatic daily updates are on, logs: journalctl -u $unit"
     echo "Fedora kernels now come only through this script, also in GNOME Software and dnf upgrade."
 }
@@ -235,10 +235,12 @@ docker:
     use-sigstore-attachments: true
 EOF
     # Merge a sigstoreSigned entry into the podman policy. python3 is part of every Fedora
-    # Workstation install. If anything unexpected happens, warn and continue WITHOUT
-    # enforcement rather than breaking updates: the pinned MOK + module-signer checks below
-    # still cover the kernel modules.
-    if ! python3 - "$state/policy.json.bak" <<'PY'
+    # Workstation install. This must NOT fail open: the RPMs inside the image carry no GPG
+    # signature of their own, so without this entry the image signature is never checked
+    # and the userspace packages (including the setuid nvidia-modprobe) install unverified.
+    # The module-signer check only covers kmod-nvidia. A failure here stops the run before
+    # the pull; the policy backup is left in place for --restore.
+    python3 - "$state/policy.json.bak" <<'PY'
 import json, os, shutil, sys
 
 backup = sys.argv[1]
@@ -279,10 +281,6 @@ try:
 except Exception:
     pass
 PY
-    then
-        echo "Warning: could not update the podman image policy, continuing without image-signature enforcement." >&2
-        return 0
-    fi
     echo "Universal Blue image signatures are now verified on pull."
 }
 
@@ -489,9 +487,18 @@ fi
 
 # In timer mode, defer when someone is logged in (see interactive_session above).
 if [ "$auto" = yes ] && interactive_session; then
-    echo "A desktop session is active, skipping the unattended update for today."
+    # A desktop that stays logged in for days would defer forever with nothing but a
+    # journal line. Count the deferrals and nag after a few, instead of staying silent.
+    mkdir -p "$state"
+    deferrals=$(( $(cat "$state/deferrals" 2>/dev/null || echo 0) + 1 ))
+    echo "$deferrals" > "$state/deferrals"
+    echo "A desktop session is active, skipping the unattended update for today ($deferrals in a row)."
+    if [ "$deferrals" -ge 3 ]; then
+        notify_users "Updates are waiting" "Someone is always logged in, so the daily NVIDIA/kernel update has been skipped $deferrals days in a row. Log out overnight or run: sudo $installed_script"
+    fi
     exit 0
 fi
+rm -f "$state/deferrals"
 
 key=/etc/pki/ublue/public_key.der
 key_url=https://raw.githubusercontent.com/ublue-os/akmods/main/certs/public_key.der
@@ -647,6 +654,8 @@ cleanup() {
 trap cleanup EXIT
 
 # Verify the container image signature (pinned cosign key, podman sigstore policy).
+# The RPMs in the image are unsigned: this signature is the ONLY verification of the
+# userspace packages, so setup_image_verification fails closed instead of continuing.
 setup_image_verification
 
 image="ghcr.io/ublue-os/akmods-nvidia-open:main-$fedora"

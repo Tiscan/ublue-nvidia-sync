@@ -71,7 +71,9 @@ AmilieFOSS, tuned by deandark). The full findings-to-changes ledger is in
   kernel modules are asserted by name, tolerating additions.
 - `kernel-devel` and friends are mirrored to the new kernel instead of staying frozen;
   self-install refuses `curl | sudo bash` instead of installing a broken timer; the timer
-  defers while someone is actually using the desktop (but not merely at the login screen).
+  defers while someone is actually using the desktop (but not merely at the login screen),
+  and after three skipped days it sends a notification instead of staying silent;
+  image-signature enforcement fails closed (the RPMs in the image are unsigned).
 - `--restore` tears down only **after** its transaction succeeds, with epoch-aware version
   comparisons.
 
