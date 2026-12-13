@@ -379,6 +379,63 @@ prune_kernels() {
     return 0
 }
 
+# A Fedora kernel newer than the running one is only usable with a Universal Blue module
+# for it. One without is a trap in the boot menu: reboot into it and the GPU has no driver
+# until uBlue catches up. Never touch the running kernel, never one with a working module,
+# never a kernel that did not come from Fedora (KOJI or test builds).
+audit_newer_kernels() {
+    local ver signer default_kernel name
+    local -a stale=() pkgs=()
+    while read -r ver; do
+        [ "$ver" != "$old_kernel" ] || continue
+        [ "$(printf '%s\n' "$old_kernel" "$ver" | sort -V | tail -1)" = "$ver" ] || continue
+        signer=$(modinfo -k "$ver" -F signer nvidia 2>/dev/null || true)
+        # A newer kernel WITH a module is a pending update; that case is handled below.
+        [ "$signer" = "$expected_signer" ] && continue
+        if [ -n "$signer" ]; then
+            echo "Warning: newer kernel $ver has an NVIDIA module signed by '$signer', not Universal Blue." >&2
+            continue
+        fi
+        if [ "$(rpm -q --qf '%{VENDOR}' "kernel-core-$ver" 2>/dev/null | sed -n 1p)" != "Fedora Project" ]; then
+            echo "Warning: newer kernel $ver has no Universal Blue driver and was not installed from Fedora; leaving it alone." >&2
+            continue
+        fi
+        stale+=("$ver")
+    done < <(rpm -qa --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V)
+    # The boot default must never point at a kernel without a driver.
+    if [ "$old_driver" != none ]; then
+        default_kernel=$(grubby --default-kernel || true)
+        default_kernel=${default_kernel#/boot/vmlinuz-}
+        if [ -n "$default_kernel" ] && [ "$default_kernel" != "$old_kernel" ] \
+            && [ "$(modinfo -k "$default_kernel" -F signer nvidia 2>/dev/null || true)" != "$expected_signer" ]; then
+            grubby --set-default "/boot/vmlinuz-$old_kernel"
+            echo "The default boot kernel $default_kernel has no Universal Blue driver; the default is now $old_kernel."
+        fi
+    fi
+    [ "${#stale[@]}" -gt 0 ] || return 0
+    for ver in "${stale[@]}"; do
+        for name in kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra kernel-devel; do
+            rpm -q "$name-$ver" >/dev/null 2>&1 && pkgs+=("$name-$ver")
+        done
+    done
+    echo "Newer Fedora kernels without a Universal Blue driver: ${stale[*]}"
+    echo "uBlue has not built the NVIDIA driver for them yet, so they cannot run this GPU."
+    if [ "$auto" = no ]; then
+        confirm "Remove them? The current kernel $old_kernel stays; they come back once uBlue has a driver for them."
+    fi
+    # Only the version-tied subpackages of the stale kernels go; nothing else is allowed to
+    # be erased to resolve the removal.
+    if dnf -y remove "${pkgs[@]}"; then
+        echo "Removed: ${stale[*]}"
+        if [ "$auto" = yes ]; then
+            notify_users "Removed a kernel without a driver" "Kernel ${stale[*]} is newer than the running one but uBlue has no NVIDIA driver for it. Removed it so the boot menu holds no driverless entry."
+        fi
+    else
+        echo "Warning: could not remove ${stale[*]}; do not boot them until uBlue has a driver." >&2
+    fi
+    return 0
+}
+
 restore_rpmfusion() {
     local akmods_key=/etc/pki/akmods/certs/public_key.der kernel ublue shared only key_status name have want
     local reinstall=() upgrade=() downgrade=() actions=() rpmfusion_repos from_repos repolist
@@ -569,6 +626,8 @@ if [ "$old_driver" != none ] && [ "$old_signer" != "$expected_signer" ]; then
 fi
 [ -f "/boot/vmlinuz-$old_kernel" ] || error "Current kernel file is missing."
 [ -f "/boot/initramfs-$old_kernel.img" ] || error "Current initramfs is missing."
+# Newer kernels without a Universal Blue driver: fix the boot default, then remove them.
+audit_newer_kernels
 
 # The RPM Fusion driver is replaced in the same DNF transaction as the install.
 # Packages with the same name as a Universal Blue one (nvidia-settings, nvidia-modprobe, ...) are replaced by the install.

@@ -6,6 +6,15 @@ version numbers yet, so entries are dated instead.
 
 ## [Unreleased]
 
+### Added
+
+- **Newer kernels without a Universal Blue driver are handled.** A Fedora kernel newer
+  than the running one that has no uBlue-built module is unusable on this GPU until
+  uBlue catches up. The script now moves the boot default off any such kernel, then
+  removes it (only version-tied subpackages, never the running kernel, never a kernel
+  with a working module, never a non-Fedora build). Interactive runs confirm; the timer
+  removes and sends a notification.
+
 ### Fixed
 
 - **Image-signature verification fails closed.** The RPMs inside the Universal Blue
@@ -28,7 +37,7 @@ version numbers yet, so entries are dated instead.
 
 ### Tests
 
-- Deferral counter coverage in `tests.sh` (22 tests, up from 19).
+- Deferral counter and newer-kernel audit coverage in `tests.sh` (30 tests, up from 19).
 
 ## 2026-12-12 - Initial public release
 

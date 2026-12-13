@@ -47,6 +47,8 @@ open(os.path.join(out, 'interactive_session.sh'), 'w').write(
     block(r'^interactive_session\(\)', r'^\}$'))
 open(os.path.join(out, 'deferral.sh'), 'w').write(
     block(r'^if \[ "\$auto" = yes \] && interactive_session; then$', r'^rm -f "\$state/deferrals"$'))
+open(os.path.join(out, 'audit_newer_kernels.sh'), 'w').write(
+    block(r'^audit_newer_kernels\(\)', r'^\}$'))
 PY
 
 # ---------- shims ----------
@@ -86,6 +88,10 @@ if [ "$1" = "-q" ]; then
         esac
     done
     if [ -n "$qf" ]; then
+        if printf '%s' "$qf" | grep -q VENDOR; then
+            echo "${MOCK_RPM_VENDOR:-Fedora Project}"
+            exit 0
+        fi
         if printf '%s' "$qf" | grep -q EPOCHNUM; then
             match_lines "$spec" | awk '{print $3}' | sed -n 1p
             exit 0
@@ -282,6 +288,66 @@ echo "$out" | grep -q "^NOTIFY:" && ok "third deferral notifies" || boom "no not
 # A run that gets past the check clears the counter.
 ( auto=no; source "$work/deferral.sh" ) >/dev/null
 [ ! -f "$state/deferrals" ] && ok "counter cleared when the update proceeds" || boom "deferral counter not cleared"
+
+echo "== newer kernels without a driver =="
+cat > "$shims/modinfo" <<'EOF'
+#!/usr/bin/env bash
+# MOCK_MODINFO lines: "<kver> <signer>"; no line = no module for that kernel.
+kver=""; while [ $# -gt 0 ]; do [ "$1" = "-k" ] && kver="$2"; shift; done
+awk -v k="$kver" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "${MOCK_MODINFO:-/dev/null}"
+EOF
+chmod +x "$shims/modinfo"
+cat > "$shims/grubby" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "--default-kernel" ]; then echo "${MOCK_DEFAULT:-/boot/vmlinuz-7.3.8-300.fc45.x86_64}"; exit 0; fi
+[ "$1" = "--set-default" ] && { echo "set-default $2" >> "$MOCK_GRUBBY_LOG"; exit 0; }
+exit 0
+EOF
+chmod +x "$shims/grubby"
+# rpm db: field 1 = name-version, field 2 = version-release.arch, field 3 = NEVRA-ish
+cat > "$work/rpm-db" <<'EOF'
+kernel-core-7.3.8-300.fc45.x86_64 7.3.8-300.fc45.x86_64 0:7.3.8-1
+kernel-core-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
+kernel-modules-7.3.9-100.fc45.x86_64 7.3.9-100.fc45.x86_64 0:7.3.9-1
+kernel-core-6.12.0-0.fc45.x86_64 6.12.0-0.fc45.x86_64 0:6.12-1
+EOF
+export MOCK_RPM_DB="$work/rpm-db" MOCK_DNF_LOG="$work/dnf.log" MOCK_GRUBBY_LOG="$work/grubby.log"
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+export MOCK_MODINFO="$work/modinfo"
+# The boot default points at the driverless newer kernel to prove it gets corrected.
+MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64; export MOCK_DEFAULT
+old_kernel=7.3.8-300.fc45.x86_64; old_driver=620.85.02; expected_signer="ublue kernel"
+auto=no   # the real script always sets it; set -u is fatal on a bare read
+# shellcheck disable=SC1090
+source "$work/audit_newer_kernels.sh"
+confirm() { :; }
+notify_users() { echo "NOTIFY:$1"; }
+: > "$work/dnf.log"; : > "$work/grubby.log"
+audit_newer_kernels > "$work/audit.out" 2>&1 || boom "audit function failed"
+rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
+echo "$rem" | grep -q 'kernel-core-7.3.9-100.fc45.x86_64' && echo "$rem" | grep -q 'kernel-modules-7.3.9' && ok "driverless newer kernel removed with its installed subpackages" || boom "stale kernel not removed: $rem"
+echo "$rem" | grep -q '7.3.8' && boom "RUNNING kernel in remove list!" || ok "running kernel untouched"
+echo "$rem" | grep -q '6.12' && boom "older kernel wrongly removed" || ok "older kernel not in scope"
+echo "$rem" | grep -q 'kernel-devel-7.3.9' && boom "subpackage not installed was queued" || ok "only installed subpackages queued"
+grep -q "set-default /boot/vmlinuz-$old_kernel" "$work/grubby.log" && ok "driverless default boot kernel corrected" || boom "default kernel not corrected"
+# A newer kernel WITH a uBlue module is a pending update: no removal, default untouched.
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n7.3.9-100.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"; : > "$work/grubby.log"
+audit_newer_kernels > /dev/null 2>&1 || boom "audit failed on pending kernel"
+[ ! -s "$work/dnf.log" ] && [ ! -s "$work/grubby.log" ] && ok "pending update kernel left alone" || boom "pending kernel touched"
+# A non-Fedora kernel is never removed, but a default pointing at it still gets corrected.
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+MOCK_RPM_VENDOR="Red Hat, Inc. (KOJI test build)" MOCK_DEFAULT=/boot/vmlinuz-7.3.9-100.fc45.x86_64
+export MOCK_RPM_VENDOR MOCK_DEFAULT
+: > "$work/dnf.log"; : > "$work/grubby.log"
+audit_newer_kernels > /dev/null 2>&1 || boom "audit failed on non-Fedora kernel"
+[ ! -s "$work/dnf.log" ] && grep -q "set-default /boot/vmlinuz-$old_kernel" "$work/grubby.log" && ok "non-Fedora kernel kept, boot default still corrected" || boom "non-Fedora kernel handled wrong"
+unset MOCK_RPM_VENDOR MOCK_DEFAULT
+# Timer mode removes without a prompt and notifies.
+printf '7.3.8-300.fc45.x86_64 ublue kernel\n' > "$work/modinfo"
+: > "$work/dnf.log"
+out=$( auto=yes; source "$work/audit_newer_kernels.sh"; audit_newer_kernels )
+echo "$out" | grep -q "^NOTIFY:" && grep -q "remove" "$work/dnf.log" && ok "auto mode removes and notifies" || boom "auto mode did not remove/notify"
 
 echo
 echo "Passed: $pass  Failed: $fail"
