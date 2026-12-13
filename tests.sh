@@ -443,6 +443,24 @@ prune_kernels >/dev/null
 rem=$(sed -n 's/^dnf -y remove //p' "$work/dnf.log")
 [ -z "$rem" ] && ok "driver-only update keeps the older kernel (two kernels kept)" || boom "pruned down to one kernel: $rem"
 
+echo "== --notice (desktop login) =="
+# The real script, run as a plain user with the state dir pointed at a temp dir.
+sed "s|^state=/var/lib/ublue-nvidia-sync\$|state=$work/state|" "$here/ublue-nvidia-sync.sh" > "$work/uns-notice.sh"
+mkdir -p "$work/state" "$work/home/.cache" "$work/notice-bin"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "notify-send: $*" >> "$0.calls"' > "$work/notice-bin/notify-send"
+# shellcheck disable=SC2034
+NOTICE_CALLS=$work/notice-bin/notify-send.calls
+chmod +x "$work/notice-bin/notify-send"
+: > $NOTICE_CALLS
+run_notice() { HOME="$work/home" PATH="$work/notice-bin:$shims:/usr/bin:/bin" bash "$work/uns-notice.sh" --notice 2>&1; }
+printf 'NVIDIA driver updated\nReboot before starting games.\n' > "$work/state/notice"
+run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "login notice shown" || boom "login notice not shown"
+run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 1 ] && ok "same notice not shown twice" || boom "notice repeated"
+sleep 1; printf 'Update failed\nRe-run by hand.\n' > "$work/state/notice"
+run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 2 ] && ok "a new notice is shown" || boom "new notice not shown"
+rm -f "$work/state/notice"; run_notice && [ "$(wc -l < $NOTICE_CALLS)" -eq 2 ] && ok "no notice file: silent" || boom "shown without a notice"
+grep -q '^Exec=\$installed_script --notice$' "$here/ublue-nvidia-sync.sh" && ok "autostart Exec is a plain path and flag" || boom "autostart Exec is not plain"
+
 echo
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]

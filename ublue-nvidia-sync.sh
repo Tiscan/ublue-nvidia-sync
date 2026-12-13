@@ -5,6 +5,8 @@
 #        --auto                                used by the daily timer: no questions,
 #                                               skips when someone is logged in,
 #                                               notifies when a reboot is needed or on failure
+#        --notice                              used by /etc/xdg/autostart at desktop login: shows the
+#                                               notification an unattended run left behind
 # For Fedora Workstation on x86_64 with Secure Boot, DNF5 (Fedora 41+) and an NVIDIA GPU
 # supported by the open kernel modules (GTX 16xx, RTX 20xx and newer).
 # On CachyOS it runs the official CachyOS Easy Anti-Cheat setup (eac-setup) instead.
@@ -22,6 +24,7 @@ export LC_ALL=C
 # These are needed by error() and the ERR trap, so they come first.
 auto=no
 opt=""
+notice_only=no
 state=/var/lib/ublue-nvidia-sync
 installed_script=/usr/local/sbin/ublue-nvidia-sync
 # The installed path as the filesystem really spells it. On some layouts /usr/local/sbin is
@@ -49,8 +52,22 @@ case "${1:-}" in
     "") ;;
     --restore) opt=--restore ;;
     --auto) auto=yes ;;
+    --notice) notice_only=yes ;;
     *) error "Unknown option '$1'. Run without options to install or update, or with --restore to go back to RPM Fusion." ;;
 esac
+
+# --notice: started from /etc/xdg/autostart at desktop login, as the logged-in user, so no
+# root, no lock and nothing else. Shows the notice an unattended run left behind, once per
+# user: the per-user stamp records that this exact notice file was already shown.
+if [ "$notice_only" = yes ]; then
+    notice=$state/notice
+    stamp=${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia-sync.seen
+    [ -s "$notice" ] && [ "$notice" -nt "$stamp" ] || exit 0
+    command -v notify-send >/dev/null || exit 0
+    mkdir -p "${stamp%/*}"
+    notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$notice")" "$(sed -n 2p "$notice")" && touch "$stamp"
+    exit 0
+fi
 
 # Unexpected failures (set -e exits) also notify in timer mode. With set -E the trap
 # also fires inside command substitutions; $$ stays the parent PID while BASHPID
@@ -226,14 +243,15 @@ IOSchedulingClass=idle
 EOF
     # Show a notice left by an unattended run at the next desktop login, once per user.
     # The notice file is compared against a per-user stamp so it is shown exactly once.
-    # Quoted heredoc: every character below is literal, nothing is expanded here.
-    cat > /etc/xdg/autostart/ublue-nvidia-sync-notice.desktop <<'EOF'
+    # Runs the installed script as the logged-in user with --notice (no shell one-liner:
+    # a desktop Entry Exec only accepts double-quoted strings, so this stays a plain path).
+    cat > /etc/xdg/autostart/ublue-nvidia-sync-notice.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=uBlue NVIDIA Sync notice
 Comment=Shows the result of the last unattended NVIDIA/kernel update
 X-GNOME-Autostart-enabled=true
-Exec=/bin/sh -c 'f=/var/lib/ublue-nvidia-sync/notice; s="${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia-sync.seen"; [ -s "$f" ] || exit 0; [ "$f" -nt "$s" ] || exit 0; notify-send -u critical -a "uBlue NVIDIA Sync" "$(sed -n 1p "$f")" "$(sed -n 2p "$f")" && touch "$s"'
+Exec=$installed_script --notice
 EOF
     cat > "/etc/systemd/system/$unit.timer" <<EOF
 [Unit]

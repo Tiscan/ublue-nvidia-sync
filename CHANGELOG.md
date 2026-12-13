@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-13
+
+### Fixed
+
+- **The login notice from 0.2.2 was not a valid autostart entry.** `desktop-file-validate`
+  rejected its `Exec` line (a desktop entry only accepts double-quoted strings, not a shell
+  one-liner). The entry now runs `ublue-nvidia-sync --notice`, a mode that needs no root
+  and shows the stored notice once per user. 0.2.2's entry is replaced on the next run.
+
 ## [0.2.2] - 2026-12-13
 
 Follow-up to the Fable review's second pass (`docs/reviews/fable-round2.md`), which found
@@ -17,7 +26,7 @@ one regression and an incomplete fix in 0.2.1.
   floor counted only installed kernels, and the pre-flight runs before the new kernel is
   installed. The incoming kernel now counts as kept.
 - **The kept notification is shown at desktop login.** An autostart entry shows it once per
-  user; the timer-run flush only worked for people who are logged in when the timer fires.
+  user, through `ublue-nvidia-sync --notice`; the timer-run flush only worked for people who are logged in when the timer fires.
   It is removed by `--restore`. A by-hand run also prints it to the terminal.
 - **Live messages are no longer stored and replayed.** The "still logged in" nag was saved
   and shown again later, including after the update had applied.
