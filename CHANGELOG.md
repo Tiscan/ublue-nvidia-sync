@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-17
+
+### Changed
+
+- The notice that kernels are excluded from dnf and the software store is printed once,
+  on the run that creates the exclusion, instead of on every run. It names Discover as
+  well as GNOME Software.
+
 ## [0.2.7] - 2026-12-17
 
 ### Fixed

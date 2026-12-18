@@ -45,8 +45,9 @@ from a pipe.
 
 Nothing. A systemd timer runs daily (`journalctl -u ublue-nvidia-sync-update`), updating
 Fedora, the kernel and the driver together. You get a desktop notification when a reboot is
-needed, or if anything fails. `dnf upgrade` and GNOME Software stay safe to use: kernels
-only arrive through this script, together with their matching driver.
+needed, or if anything fails. `dnf upgrade` and the software store (Discover, GNOME Software)
+stay safe to use: this script excludes kernel updates from them, so kernels only arrive
+through the script, together with their matching driver.
 
 To go back to the RPM Fusion driver: `sudo ./ublue-nvidia-sync.sh --restore`.
 

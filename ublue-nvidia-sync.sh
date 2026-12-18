@@ -271,7 +271,8 @@ setup_automatic() {
     # Only self-install from a regular file with a shebang. Under `curl | sudo bash` $0 is
     # "bash" and under `sudo bash <(curl ...)` it is a pipe fd: copying those would install
     # garbage as the update tool. Refuse instead of installing a broken timer.
-    local self_source
+    local self_source had_override=no
+    [ -s "$repo_override" ] && had_override=yes
     self_source=$(readlink -f "$0" 2>/dev/null || true)
     if [ -n "$self_source" ] && [ -f "$self_source" ] && [ "$self_source" != "$installed_real" ]; then
         [ "$(head -c2 "$self_source" 2>/dev/null)" = '#!' ] \
@@ -325,7 +326,10 @@ EOF
     systemctl daemon-reload
     systemctl enable --now "$unit.timer"
     echo "Automatic daily updates are on, logs: journalctl -u $unit"
-    echo "Fedora kernels now come only through this script, also in GNOME Software and dnf upgrade."
+    # The exclusion is the one change here that affects other tools, so it is announced
+    # once, on the run that creates it, and not on every later run.
+    [ "$had_override" = yes ] || echo "Kernel updates are now excluded from dnf and the software store (Discover, GNOME Software).
+Kernels arrive only through this script, together with their NVIDIA driver."
 }
 
 # Install the pinned Universal Blue cosign key and make podman enforce the image signature
