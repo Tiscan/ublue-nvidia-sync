@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-17
+
+### Fixed
+
+- **A kernel update with an unchanged driver version left the new kernel without a
+  module.** The kmod package has no kernel version in its NEVR, so uBlue's build for the
+  new kernel carries the same name-version-release as the one installed for the old
+  kernel. DNF reported it as already installed and skipped it, and the run ended with
+  "Installed driver has the wrong signer" and the boot default left on the old kernel.
+  The kmod package is now reinstalled when its NEVR is unchanged.
+- A missing module for the new kernel now reports that, instead of "wrong signer".
+
 ## [0.2.6] - 2026-12-13
 
 Follow-up to the Fable review's fifth pass (`docs/reviews/fable-round5.md`), which also

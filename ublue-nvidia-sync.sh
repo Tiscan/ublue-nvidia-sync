@@ -1036,9 +1036,22 @@ setup_negativo17_key
 selinux_action=--action=install
 rpm -q nvidia-driver-selinux >/dev/null 2>&1 && selinux_action=--action=upgrade
 
+# The kmod package carries no kernel version in its NEVR, only in its files: a new
+# kernel with an unchanged driver version ships an RPM with the SAME
+# name-version-release as the one installed for the previous kernel. DNF then reports
+# it as already installed and skips it, so the new kernel lands without a module (the
+# signer check below stops the run, with the boot default left on the old kernel).
+# Reinstall replaces it when the NEVRs are identical; a different NEVR is an upgrade,
+# which --action=install already performs.
+kmod_action=--action=install
+kmod_evr=$(rpm -qp --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' "$kmod")
+if [ "$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' kmod-nvidia 2>/dev/null | sed -n 1p)" = "$kmod_evr" ]; then
+    kmod_action=--action=reinstall
+fi
+
 echo "Installing the kernel and NVIDIA drivers, don't reboot yet"
 updating=yes
-actions=(--action=install "${kernels[@]}" "$kmod" "${drivers[@]}" "$selinux_action" nvidia-driver-selinux)
+actions=("$kmod_action" "$kmod" --action=install "${kernels[@]}" "${drivers[@]}" "$selinux_action" nvidia-driver-selinux)
 [ "${#rpmfusion[@]}" -eq 0 ] || actions+=(--action=remove "${rpmfusion[@]}")
 # --allowerasing is only used when the RPM Fusion driver is being replaced in the same
 # transaction (an interactive switch). In steady state and in --auto mode nothing is
@@ -1065,6 +1078,8 @@ grubby --set-default "/boot/vmlinuz-$old_kernel"
 # BEFORE the new kernel becomes the default: if it fails, the default must not
 # point at a kernel without an initramfs.
 depmod -a "$new_kernel"
+modinfo -k "$new_kernel" nvidia >/dev/null 2>&1 \
+    || error "No NVIDIA module is installed for kernel $new_kernel; the kmod package was not replaced. Re-run by hand: sudo $installed_script"
 [ "$(modinfo -k "$new_kernel" -F signer nvidia)" = "$expected_signer" ] || error "Installed driver has the wrong signer."
 [ "$(modinfo -k "$new_kernel" -F version nvidia)" = "$new_driver" ] || error "Installed driver has the wrong version."
 dracut --force --kver "$new_kernel"
