@@ -57,6 +57,10 @@ open(os.path.join(out, 'notice_reboot_done.sh'), 'w').write(
     block(r'^notice_reboot_done\(\)', r'^\}$'))
 open(os.path.join(out, 'flush_notice.sh'), 'w').write(
     block(r'^flush_notice\(\)', r'^\}$'))
+open(os.path.join(out, 'kmod_action.sh'), 'w').write(
+    block(r'^kmod_action=--action=install$', r'^actions=\('))
+open(os.path.join(out, 'module_guard.sh'), 'w').write(
+    block(r'^modinfo -k "\$new_kernel" nvidia >/dev/null', r'^    \|\| error'))
 PY
 
 # ---------- shims ----------
@@ -112,6 +116,11 @@ if [ "$1" = "-q" ]; then
     lines=$(match_lines "$spec" | awk '{print $1}')
     [ -n "$lines" ] && { printf '%s\n' "$lines"; exit 0; }
     exit 1
+fi
+# rpm -qp <file>: a local package file. MOCK_RPMFILE_EVR is its epoch:version-release.
+if [ "$1" = "-qp" ]; then
+    echo "${MOCK_RPMFILE_EVR:-}"
+    exit 0
 fi
 exit 0
 EOF
@@ -624,6 +633,55 @@ printf 'Removed a kernel\nKernel 7.3.10.\n' > "$work/state/notice.info"
 run_notice; [ "$(count)" -eq $((c + 1)) ] && ok "fresh info notice shown" || boom "fresh info notice not shown"
 rm -f "$work/state"/notice.* "$work/home/.cache"/ublue-nvidia-sync.seen.*
 unset MOCK_MODINFO_VERSION
+
+echo "== kmod reinstall on an unchanged NEVR =="
+# uBlue's kmod-nvidia NEVR carries no kernel version: a kernel bump with the same driver
+# version ships the same NEVR as the installed package, and a plain install is skipped
+# by DNF as "already installed", leaving the new kernel without a module.
+kmod_case() { # kmod_case <desc> <expected kmod action> <installed EVR or ""> <file EVR>
+    local desc="$1" expect="$2" have="$3" want="$4"
+    if [ -n "$have" ]; then
+        printf 'kmod-nvidia 620.85.02-2.fc45.x86_64 %s\n' "$have" > "$work/rpm-db"
+    else
+        : > "$work/rpm-db"
+    fi
+    local kmod=/tmp/kmod-nvidia-7.3.9-300.fc45.x86_64-620.85.02-2.fc45.x86_64.rpm
+    # shellcheck disable=SC2034  # read by the sourced block
+    local -a kernels=("kernel-7.3.9-300.fc45.x86_64") drivers=("/tmp/nvidia-driver.rpm") actions=()
+    # shellcheck disable=SC2034  # read by the sourced block
+    local selinux_action=--action=upgrade updating=no kmod_action kmod_evr
+    # shellcheck disable=SC1090
+    MOCK_RPMFILE_EVR="$want" source "$work/kmod_action.sh" >/dev/null
+    check "$desc" "$expect" "$kmod_action"
+    # The kmod must sit under its own action, never under the kernel's --action=install.
+    check "$desc: kmod placed under that action" "$expect $kmod" "${actions[0]} ${actions[1]}"
+}
+kmod_case "same NEVR (kernel bump, same driver) -> reinstall" --action=reinstall "3:620.85.02-2.fc45" "3:620.85.02-2.fc45"
+kmod_case "newer driver -> install"                          --action=install   "3:620.85.02-2.fc45" "3:620.133.07-1.fc45"
+kmod_case "same version, new release -> install"             --action=install   "3:620.85.02-2.fc45" "3:620.85.02-3.fc45"
+kmod_case "no kmod installed yet (first switch) -> install"  --action=install   ""                   "3:620.85.02-2.fc45"
+
+echo "== missing module for the new kernel =="
+module_guard_case() { # module_guard_case <desc> <expect: ok|error> <modinfo exit code>
+    local desc="$1" expect="$2" rc="$3" got
+    got=$(
+        # shellcheck disable=SC2034  # read by the sourced block
+        new_kernel=7.3.9-300.fc45.x86_64 installed_script=/usr/local/sbin/ublue-nvidia-sync
+        modinfo() { return "$rc"; }
+        error() { echo "error: $*"; exit 1; }
+        # shellcheck disable=SC1090
+        source "$work/module_guard.sh"
+        echo ok
+    )
+    case "$got" in
+        ok) got=ok ;;
+        *"No NVIDIA module is installed for kernel 7.3.9-300.fc45.x86_64"*) got=error ;;
+        *) got="unexpected: $got" ;;
+    esac
+    check "$desc" "$expect" "$got"
+}
+module_guard_case "module present -> continues"               ok    0
+module_guard_case "module missing -> names the missing module" error 1
 
 echo
 echo "Passed: $pass  Failed: $fail"

@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-18
+
+### Added
+
+- Tests for the v0.2.7 fix: the kmod package is reinstalled when its NEVR matches the
+  installed one, installed otherwise, and always sits under its own action in the
+  transaction. A missing module for the new kernel is reported as such. Checked by
+  reverting the fix, which fails the new tests (81 tests in total).
+
 ## [0.2.8] - 2026-12-17
 
 ### Changed
