@@ -4,3 +4,6 @@ original-script.sh
 # - the model-review caller harnesses, tied to this maintainer's local API setup
 round2_neon.py
 round2_sonnet.py
+
+# - timestamped pre-edit backups
+*.bak-*
