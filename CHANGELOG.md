@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+### Added
+
+- `--version` prints the version and exits, without sudo.
+- Every run prints its version as the first line, so the terminal and
+  `journalctl -u ublue-nvidia-sync-update` show which version did the work.
+
 ## [0.2.9] - 2026-12-18
 
 ### Added

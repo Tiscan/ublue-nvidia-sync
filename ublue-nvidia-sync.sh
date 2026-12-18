@@ -7,6 +7,7 @@
 #                                               notifies when a reboot is needed or on failure
 #        --notice                              used by /etc/xdg/autostart at desktop login: shows the
 #                                               notification an unattended run left behind
+#        --version                             print the version and exit (no sudo needed)
 # For Fedora Workstation on x86_64 with Secure Boot, DNF5 (Fedora 41+) and an NVIDIA GPU
 # supported by the open kernel modules (GTX 16xx, RTX 20xx and newer).
 # On CachyOS it runs the official CachyOS Easy Anti-Cheat setup (eac-setup) instead.
@@ -20,6 +21,9 @@ set -euo pipefail
 set -E
 shopt -s nullglob
 export LC_ALL=C
+
+# Released version. Bumped with every CHANGELOG release; tests.sh checks the two match.
+version=0.3.0
 
 # These are needed by error() and the ERR trap, so they come first.
 auto=no
@@ -53,7 +57,8 @@ case "${1:-}" in
     --restore) opt=--restore ;;
     --auto) auto=yes ;;
     --notice) notice_only=yes ;;
-    *) error "Unknown option '$1'. Run without options to install or update, or with --restore to go back to RPM Fusion." ;;
+    --version) echo "ublue-nvidia-sync $version"; exit 0 ;;
+    *) error "Unknown option '$1'. Run without options to install or update, --restore to go back to RPM Fusion, or --version." ;;
 esac
 
 # --notice: started from /etc/xdg/autostart at desktop login, as the logged-in user, so no
@@ -108,6 +113,8 @@ fi
 mkdir -p /run/lock
 exec 9>/run/lock/ublue-nvidia-update.lock
 flock -n 9 || error "An update is already running."
+# First line of every run, so a terminal or the journal shows which version did the work.
+echo "ublue-nvidia-sync $version"
 
 repo_override=/etc/dnf/repos.override.d/80-ublue-nvidia-sync.repo
 cosign_key=/etc/pki/containers/ublue-cosign.pub

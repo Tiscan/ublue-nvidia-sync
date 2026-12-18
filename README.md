@@ -51,6 +51,9 @@ through the script, together with their matching driver.
 
 To go back to the RPM Fusion driver: `sudo ./ublue-nvidia-sync.sh --restore`.
 
+To see which version is installed: `ublue-nvidia-sync --version`. Every run also prints
+its version as the first line, in the terminal and in the journal.
+
 ## How this differs from the original
 
 This is a hardened rewrite of the

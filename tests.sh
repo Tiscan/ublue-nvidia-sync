@@ -683,6 +683,16 @@ module_guard_case() { # module_guard_case <desc> <expect: ok|error> <modinfo exi
 module_guard_case "module present -> continues"               ok    0
 module_guard_case "module missing -> names the missing module" error 1
 
+echo "== version =="
+# The script's version must match the newest release in the changelog, and --version must
+# answer without root and without touching anything else.
+script_version=$(sed -nE 's/^version=([0-9][0-9.]*)$/\1/p' "$here/ublue-nvidia-sync.sh")
+changelog_version=$(sed -nE 's/^## \[([0-9][0-9.]*)\].*/\1/p' "$here/CHANGELOG.md" | sed -n 1p)
+check "script version matches the newest changelog release" "$changelog_version" "$script_version"
+got=$(env -i PATH=/usr/bin:/bin bash "$here/ublue-nvidia-sync.sh" --version 2>&1); rc=$?
+check "--version prints the version" "ublue-nvidia-sync $script_version" "$got"
+check "--version exits 0 without root" 0 "$rc"
+
 echo
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]
