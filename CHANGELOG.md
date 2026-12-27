@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+
+- Stop GNOME Software showing a bogus "Enable…" MOK-enrollment button on the NVIDIA
+  driver page: the nvidia-driver RPM's AppStream metadata asks for an enrolled
+  /etc/pki/akmods key, which this setup never uses (the uBlue MOK signs the module).
+  The script now deletes that metadata file after every driver transaction.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

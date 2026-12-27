@@ -23,7 +23,7 @@ shopt -s nullglob
 export LC_ALL=C
 
 # Released version. Bumped with every CHANGELOG release; tests.sh checks the two match.
-version=0.3.0
+version=0.3.1
 
 # These are needed by error() and the ERR trap, so they come first.
 auto=no
@@ -484,6 +484,16 @@ PY
 # Remove kernels that are neither the running one nor the newest one. Belt and braces
 # alongside installonly_limit=2: the kernel exclusion means normal updates never prune,
 # so without this /boot fills up over time.
+# GNOME Software turns the driver page's button into "Enable…" when the package's
+# AppStream metadata carries GnomeSoftware::requires-akmods-key and the local
+# /etc/pki/akmods cert is not enrolled in shim. This driver is signed with the uBlue MOK,
+# so that prompt is a false positive. Drop the metadata file after the transaction; the
+# nvidia-driver RPM writes it back on its next update, which lands here again.
+driver_metainfo_file=/usr/share/metainfo/com.nvidia.driver.metainfo.xml
+hide_gs_driver_metainfo() {
+    rm -f "$driver_metainfo_file"
+}
+
 prune_kernels() {
     local keep=("$old_kernel" "$new_kernel") k name pkgs=()
     local -a installed_versions=() good=()
@@ -1083,6 +1093,7 @@ if ! dnf --refresh --setopt=installonly_limit=2 --setopt=disable_excludes='fedor
     error "The update transaction failed. Re-run by hand: sudo $installed_script"
 fi
 
+hide_gs_driver_metainfo
 grubby --set-default "/boot/vmlinuz-$old_kernel"
 
 # Check the installed driver and prepare the new kernel for boot. dracut runs

@@ -47,6 +47,8 @@ open(os.path.join(out, 'interactive_session.sh'), 'w').write(
     block(r'^interactive_session\(\)', r'^\}$'))
 open(os.path.join(out, 'deferral.sh'), 'w').write(
     block(r'^if \[ "\$auto" = yes \] && interactive_session; then$', r'^rm -f "\$state/deferrals"$'))
+open(os.path.join(out, 'hide_gs_driver_metainfo.sh'), 'w').write(
+    block(r'^hide_gs_driver_metainfo\(\)', r'^\}$'))
 open(os.path.join(out, 'audit_newer_kernels.sh'), 'w').write(
     block(r'^audit_newer_kernels\(\)', r'^\}$'))
 open(os.path.join(out, 'notify_users.sh'), 'w').write(
@@ -682,6 +684,15 @@ module_guard_case() { # module_guard_case <desc> <expect: ok|error> <modinfo exi
 }
 module_guard_case "module present -> continues"               ok    0
 module_guard_case "module missing -> names the missing module" error 1
+
+echo "== hide_gs_driver_metainfo =="
+# GNOME Software's "Enable…" MOK prompt is driven by this AppStream metadata file; the
+# script must remove it after every driver transaction (the RPM restores it on update).
+hf="$work/driver.metainfo.xml"; echo "<component/>" > "$hf"
+got=$( ( driver_metainfo_file="$hf"; source "$work/hide_gs_driver_metainfo.sh"; hide_gs_driver_metainfo; [ -e "$hf" ] && echo present || echo gone ) )
+check "metainfo file removed" "gone" "$got"
+got=$( ( driver_metainfo_file="$work/missing.xml"; source "$work/hide_gs_driver_metainfo.sh"; hide_gs_driver_metainfo; echo ok ) )
+check "missing metainfo file is not an error" "ok" "$got"
 
 echo "== version =="
 # The script's version must match the newest release in the changelog, and --version must
